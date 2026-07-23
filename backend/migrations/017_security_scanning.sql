@@ -187,8 +187,8 @@ select
   s.id,
   s.artifact_sha256,
   'migration',
-  'skill-security-v1',
-  'sha256:b9cdf911ae67114bdaee8c2e44e07624843e5325e5bca50e9896381f633e74df',
+  'skill-security-v2',
+  'sha256:48a49f60a2820eedd7e37d0e92e6a8c329bedd5b2ede0b757b568f4514c279bb',
   '{"backfilled":true}'::jsonb
 from skill_square.submissions s
 where s.artifact_sha256 ~ '^[0-9a-f]{64}$'

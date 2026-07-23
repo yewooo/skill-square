@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Any, Iterable
 
 
-SECURITY_POLICY_VERSION = "skill-security-v1"
+SECURITY_POLICY_VERSION = "skill-security-v2"
 STRUCTURAL_SCANNER = "skill-square-archive"
 STRUCTURAL_SCANNER_VERSION = "1.0.0"
 STRUCTURAL_RULE_IDS = (
@@ -35,7 +35,12 @@ SCANNER_BUNDLE_DIGEST = "sha256:" + hashlib.sha256(
                     "name": STRUCTURAL_SCANNER,
                     "version": STRUCTURAL_SCANNER_VERSION,
                     "rules_digest": STRUCTURAL_RULES_DIGEST,
-                }
+                },
+                {"name": "clamav", "version": "1.5.3"},
+                {"name": "gitleaks", "version": "8.30.1"},
+                {"name": "semgrep", "version": "1.170.0"},
+                {"name": "osv-scanner", "version": "2.4.0"},
+                {"name": "syft", "version": "1.49.0"},
             ],
         },
         sort_keys=True,
@@ -452,6 +457,44 @@ def load_security_report(
         "scanners": [dict(item) for item in scanners],
         "findings": [dict(item) for item in findings],
     }
+    attestations = conn.execute(
+        """
+        select public_id, attestation_type, verification_status, verifier,
+               verifier_version, bundle_sha256, verified_identity, verified_issuer,
+               verification_summary, failure_code, failure_message,
+               verified_at, created_at
+        from skill_square.security_attestations
+        where submission_id = %s and artifact_sha256 = %s
+        order by created_at desc
+        """,
+        (submission_id, run["artifact_sha256"]),
+    ).fetchall()
+    payload["attestations"] = [dict(item) for item in attestations]
+    dynamic = conn.execute(
+        """
+        select public_id, status, required_isolation, runner, policy_version,
+               result_summary, failure_code, failure_message,
+               started_at, completed_at, created_at
+        from skill_square.security_dynamic_analysis_requests
+        where submission_id = %s and artifact_sha256 = %s
+        order by created_at desc limit 1
+        """,
+        (submission_id, run["artifact_sha256"]),
+    ).fetchone()
+    payload["dynamic_analysis"] = dict(dynamic) if dynamic else None
+    scan_artifacts = conn.execute(
+        """
+        select scanner, artifact_type, media_type, sha256, size_bytes, created_at
+        from skill_square.security_scan_artifacts
+        where scan_run_id = %s
+        order by scanner, artifact_type
+        """,
+        (run["id"],),
+    ).fetchall()
+    payload["scan_artifacts"] = [
+        dict(item) | {"digest": f"sha256:{item['sha256']}"}
+        for item in scan_artifacts
+    ]
     if include_history:
         history = conn.execute(
             """
@@ -492,6 +535,13 @@ def public_security_summary(report: dict[str, Any] | None) -> dict[str, Any]:
             item["scanner"]: item["status"]
             for item in report.get("scanners", [])
         },
+        "provenance_verified": any(
+            item.get("verification_status") == "verified"
+            for item in report.get("attestations", [])
+        ),
+        "dynamic_analysis_status": (
+            (report.get("dynamic_analysis") or {}).get("status")
+        ),
     }
 
 

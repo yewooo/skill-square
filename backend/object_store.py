@@ -121,6 +121,7 @@ class SkillSquareObjectStore:
         if self.backend == LOCAL_PROVIDER:
             (self.project_root / "storage" / "submissions").mkdir(parents=True, exist_ok=True)
             (self.project_root / "storage" / "artifacts").mkdir(parents=True, exist_ok=True)
+            (self.project_root / "storage" / "security").mkdir(parents=True, exist_ok=True)
             return
         client = self._client()
         for bucket in (self.settings.submissions_bucket, self.settings.artifacts_bucket):
@@ -161,6 +162,51 @@ class SkillSquareObjectStore:
             return StoredObject(LOCAL_PROVIDER, "", relative, sha256=sha256, size_bytes=len(content))
         key = PurePosixPath("sha256", sha256[:2], f"{sha256}.zip").as_posix()
         return self._put_s3(self.settings.artifacts_bucket, key, content, sha256, immutable=True)
+
+    def put_security_report(
+        self,
+        scan_run_public_id: str,
+        artifact_type: str,
+        content: bytes,
+        *,
+        sha256: str,
+        media_type: str = "application/json",
+    ) -> StoredObject:
+        safe_run = _safe_filename(scan_run_public_id)
+        safe_type = _safe_filename(artifact_type)
+        suffix = ".json" if "json" in media_type else ".bin"
+        if self.backend == LOCAL_PROVIDER:
+            relative = PurePosixPath(
+                "storage",
+                "security",
+                safe_run,
+                f"{safe_type}-{sha256}{suffix}",
+            ).as_posix()
+            destination = self._local_path(relative)
+            if destination.is_file():
+                self._verify_digest(destination.read_bytes(), sha256)
+            else:
+                self._atomic_local_write(relative, content)
+            return StoredObject(
+                LOCAL_PROVIDER,
+                "",
+                relative,
+                sha256=sha256,
+                size_bytes=len(content),
+            )
+        key = PurePosixPath(
+            "security",
+            safe_run,
+            f"{safe_type}-{sha256}{suffix}",
+        ).as_posix()
+        return self._put_s3(
+            self.settings.submissions_bucket,
+            key,
+            content,
+            sha256,
+            immutable=True,
+            content_type=media_type,
+        )
 
     def put_submission_from_path(
         self,
@@ -375,6 +421,7 @@ class SkillSquareObjectStore:
         sha256: str,
         *,
         immutable: bool = False,
+        content_type: str = "application/zip",
     ) -> StoredObject:
         self._verify_digest(content, sha256)
         client = self._client()
@@ -396,7 +443,7 @@ class SkillSquareObjectStore:
                 Key=key,
                 Body=content,
                 ContentLength=len(content),
-                ContentType="application/zip",
+                ContentType=content_type,
                 Metadata={"sha256": sha256},
             )
         except Exception as exc:

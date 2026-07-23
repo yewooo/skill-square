@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
@@ -33,10 +34,17 @@ from backend.security import (
     STRUCTURAL_SCANNER_VERSION,
     evaluate_structural_security,
 )
+from backend.security_scanners import (
+    SEVERITY_ORDER,
+    SCANNER_STAGES,
+    ScannerResult,
+    run_external_scanners,
+)
 
 
 LOGGER = logging.getLogger("skill-square-security-worker")
 LEASE_SECONDS = 300
+RULES_PATH = PROJECT_ROOT / "backend" / "security_rules" / "skill-square.yml"
 
 
 def _required_scanners() -> set[str]:
@@ -53,8 +61,18 @@ def _required_scanners() -> set[str]:
             "gitleaks",
             "semgrep",
             "osv-scanner",
+            "syft",
         }
     return configured or {STRUCTURAL_SCANNER}
+
+
+def _enabled_scanners() -> set[str]:
+    configured = {
+        item.strip()
+        for item in os.getenv("SKILL_SQUARE_SECURITY_ENABLED_SCANNERS", "").split(",")
+        if item.strip()
+    }
+    return configured | _required_scanners()
 
 
 def _object_store() -> SkillSquareObjectStore:
@@ -137,6 +155,9 @@ def _record_event(
     event_type: str,
     comment: str,
     metadata: dict[str, Any],
+    *,
+    from_status: str | None = None,
+    to_status: str | None = None,
 ) -> None:
     conn.execute(
         """
@@ -149,8 +170,8 @@ def _record_event(
             job["submission_id"],
             job["submission_public_id"],
             event_type,
-            job["submission_status"],
-            job["submission_status"],
+            from_status or job["submission_status"],
+            to_status or job["submission_status"],
             comment,
             json.dumps(metadata, ensure_ascii=False),
         ),
@@ -205,24 +226,73 @@ def _complete_job(
     job: dict[str, Any],
     *,
     inspected: dict[str, Any],
+    external_results: list[ScannerResult],
+    scan_artifacts: list[dict[str, Any]],
+    structural_duration_ms: int,
     started_at: datetime,
 ) -> None:
     evaluation = evaluate_structural_security(inspected)
     completed_at = datetime.now(UTC)
     required = _required_scanners()
-    completed_scanners = {STRUCTURAL_SCANNER}
+    scanner_results = [
+        ScannerResult(
+            scanner=STRUCTURAL_SCANNER,
+            scanner_version=STRUCTURAL_SCANNER_VERSION,
+            rules_digest=STRUCTURAL_RULES_DIGEST,
+            status=evaluation.scanner_status,
+            findings=evaluation.findings,
+            summary=evaluation.summary,
+            duration_ms=structural_duration_ms,
+        ),
+        *external_results,
+    ]
+    completed_scanners = {
+        result.scanner
+        for result in scanner_results
+        if result.status not in {"failed", "skipped"}
+    }
     missing_scanners = sorted(required - completed_scanners)
-    final_verdict = evaluation.verdict
-    final_risk = evaluation.risk_level
+    all_findings = [finding for result in scanner_results for finding in result.findings]
+    if all_findings:
+        final_risk = max(
+            (finding["severity"] for finding in all_findings),
+            key=lambda value: SEVERITY_ORDER[value],
+        )
+    else:
+        final_risk = "info"
+    if any(finding["is_blocking"] for finding in all_findings):
+        final_verdict = "blocked"
+    elif any(
+        SEVERITY_ORDER[finding["severity"]] >= SEVERITY_ORDER["medium"]
+        for finding in all_findings
+    ):
+        final_verdict = "review_required"
+    else:
+        final_verdict = "passed"
     run_status = "completed"
-    submission_security_status = evaluation.verdict
+    submission_security_status = final_verdict
     failure_code: str | None = None
     failure_message: str | None = None
+    stages = dict(evaluation.summary.get("stages") or {})
+    for result in external_results:
+        stages[SCANNER_STAGES.get(result.scanner, result.scanner)] = result.status
+    severity_counts = {
+        severity: sum(1 for finding in all_findings if finding["severity"] == severity)
+        for severity in ("critical", "high", "medium", "low", "info")
+    }
     summary = {
         **evaluation.summary,
+        "stages": stages,
+        "finding_count": len(all_findings),
+        "blocking_finding_count": sum(1 for finding in all_findings if finding["is_blocking"]),
+        "severity_counts": severity_counts,
         "required_scanners": sorted(required),
         "completed_scanners": sorted(completed_scanners),
+        "attempted_scanners": sorted(result.scanner for result in scanner_results),
         "missing_required_scanners": missing_scanners,
+        "scanner_durations_ms": {
+            result.scanner: result.duration_ms for result in scanner_results
+        },
     }
     if missing_scanners:
         run_status = "failed"
@@ -278,38 +348,39 @@ def _complete_job(
                 )
                 return
 
-            conn.execute(
-                """
-                insert into skill_square.security_scanner_results (
-                  scan_run_id, scanner, scanner_version, rules_digest,
-                  status, finding_count, summary, started_at, completed_at
-                ) values (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)
-                on conflict (scan_run_id, scanner) do update
-                set scanner_version = excluded.scanner_version,
-                    rules_digest = excluded.rules_digest,
-                    status = excluded.status,
-                    finding_count = excluded.finding_count,
-                    summary = excluded.summary,
-                    started_at = excluded.started_at,
-                    completed_at = excluded.completed_at
-                """,
-                (
-                    job["scan_run_id"],
-                    STRUCTURAL_SCANNER,
-                    STRUCTURAL_SCANNER_VERSION,
-                    STRUCTURAL_RULES_DIGEST,
-                    evaluation.scanner_status,
-                    len(evaluation.findings),
-                    json.dumps(evaluation.summary, ensure_ascii=False),
-                    started_at,
-                    completed_at,
-                ),
-            )
-            conn.execute(
-                "delete from skill_square.security_findings where scan_run_id = %s and scanner = %s",
-                (job["scan_run_id"], STRUCTURAL_SCANNER),
-            )
-            if evaluation.findings:
+            for result in scanner_results:
+                conn.execute(
+                    """
+                    insert into skill_square.security_scanner_results (
+                      scan_run_id, scanner, scanner_version, rules_digest,
+                      status, finding_count, summary, started_at, completed_at
+                    ) values (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s)
+                    on conflict (scan_run_id, scanner) do update
+                    set scanner_version = excluded.scanner_version,
+                        rules_digest = excluded.rules_digest,
+                        status = excluded.status,
+                        finding_count = excluded.finding_count,
+                        summary = excluded.summary,
+                        started_at = excluded.started_at,
+                        completed_at = excluded.completed_at
+                    """,
+                    (
+                        job["scan_run_id"],
+                        result.scanner,
+                        result.scanner_version,
+                        result.rules_digest,
+                        result.status,
+                        len(result.findings),
+                        json.dumps(result.summary, ensure_ascii=False),
+                        started_at,
+                        completed_at,
+                    ),
+                )
+                conn.execute(
+                    "delete from skill_square.security_findings where scan_run_id = %s and scanner = %s",
+                    (job["scan_run_id"], result.scanner),
+                )
+            if all_findings:
                 with conn.cursor() as cursor:
                     cursor.executemany(
                         """
@@ -336,9 +407,39 @@ def _complete_job(
                                 finding["is_blocking"],
                                 finding["fingerprint"],
                             )
-                            for finding in evaluation.findings
+                            for finding in all_findings
                         ],
                     )
+            for artifact in scan_artifacts:
+                conn.execute(
+                    """
+                    insert into skill_square.security_scan_artifacts (
+                      scan_run_id, scanner, artifact_type, media_type,
+                      storage_provider, bucket, object_key, version_id,
+                      sha256, size_bytes
+                    ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    on conflict (scan_run_id, scanner, artifact_type) do update
+                    set media_type = excluded.media_type,
+                        storage_provider = excluded.storage_provider,
+                        bucket = excluded.bucket,
+                        object_key = excluded.object_key,
+                        version_id = excluded.version_id,
+                        sha256 = excluded.sha256,
+                        size_bytes = excluded.size_bytes
+                    """,
+                    (
+                        job["scan_run_id"],
+                        artifact["scanner"],
+                        artifact["artifact_type"],
+                        artifact["media_type"],
+                        artifact["stored"].provider,
+                        artifact["stored"].bucket,
+                        artifact["stored"].object_key,
+                        artifact["stored"].version_id,
+                        artifact["stored"].sha256,
+                        artifact["stored"].size_bytes,
+                    ),
+                )
             conn.execute(
                 """
                 update skill_square.security_scan_runs
@@ -388,6 +489,41 @@ def _complete_job(
                     job["scan_run_id"],
                 ),
             )
+            if final_verdict == "blocked" and final_risk == "critical":
+                revoked = conn.execute(
+                    """
+                    update skill_square.skill_artifact_versions
+                    set revocation_status = 'security_revoked',
+                        distribution_status = 'unpublished',
+                        revoked_at = coalesce(revoked_at, now())
+                    where submission_id = %s
+                      and revocation_status = 'active'
+                    returning public_id
+                    """,
+                    (job["submission_id"],),
+                ).fetchall()
+                if revoked:
+                    conn.execute(
+                        """
+                        update skill_square.submissions
+                        set status = 'unpublished', unpublished_at = coalesce(unpublished_at, now())
+                        where id = %s and status = 'approved'
+                        """,
+                        (job["submission_id"],),
+                    )
+                    _record_event(
+                        conn,
+                        job,
+                        "security_revoked",
+                        "Critical 安全发现已自动撤销发布制品",
+                        {
+                            "scan_run_id": job["scan_run_public_id"],
+                            "artifact_versions": [row["public_id"] for row in revoked],
+                            "risk_level": "critical",
+                        },
+                        from_status=job["submission_status"],
+                        to_status="unpublished",
+                    )
             _record_event(
                 conn,
                 job,
@@ -526,6 +662,39 @@ def _complete_invalid_archive(
                 """,
                 (job["artifact_sha256"], job["submission_id"], job["scan_run_id"]),
             )
+            revoked = conn.execute(
+                """
+                update skill_square.skill_artifact_versions
+                set revocation_status = 'artifact_compromised',
+                    distribution_status = 'unpublished',
+                    revoked_at = coalesce(revoked_at, now())
+                where submission_id = %s and revocation_status = 'active'
+                returning public_id
+                """,
+                (job["submission_id"],),
+            ).fetchall()
+            if revoked:
+                conn.execute(
+                    """
+                    update skill_square.submissions
+                    set status = 'unpublished', unpublished_at = coalesce(unpublished_at, now())
+                    where id = %s and status = 'approved'
+                    """,
+                    (job["submission_id"],),
+                )
+                _record_event(
+                    conn,
+                    job,
+                    "security_revoked",
+                    "制品完整性校验失败，已自动撤销发布",
+                    {
+                        "scan_run_id": job["scan_run_public_id"],
+                        "artifact_versions": [row["public_id"] for row in revoked],
+                        "revocation_status": "artifact_compromised",
+                    },
+                    from_status=job["submission_status"],
+                    to_status="unpublished",
+                )
             _record_event(
                 conn,
                 job,
@@ -643,14 +812,53 @@ def process_once(store: SkillSquareObjectStore | None = None) -> bool:
             digest_field="artifact_sha256",
             size_field="file_size_bytes",
         )
-        content = (store or _object_store()).read_bytes(
+        active_store = store or _object_store()
+        content = active_store.read_bytes(
             reference,
             expected_sha256=job["artifact_sha256"],
         )
+        structural_started = time.monotonic()
         inspected = inspect_zip(content)
+        structural_duration_ms = max(
+            0,
+            round((time.monotonic() - structural_started) * 1000),
+        )
         if inspected["artifact_sha256"] != job["artifact_sha256"]:
             raise ObjectStorageError("扫描内容与固定制品摘要不一致")
-        _complete_job(job, inspected=inspected, started_at=started_at)
+        enabled = _enabled_scanners() - {STRUCTURAL_SCANNER}
+        external_results = run_external_scanners(
+            content,
+            enabled=enabled,
+            required=_required_scanners(),
+            rules_path=RULES_PATH,
+        )
+        scan_artifacts: list[dict[str, Any]] = []
+        for result in external_results:
+            for artifact in result.artifacts:
+                digest = hashlib.sha256(artifact.content).hexdigest()
+                stored = active_store.put_security_report(
+                    job["scan_run_public_id"],
+                    artifact.artifact_type,
+                    artifact.content,
+                    sha256=digest,
+                    media_type=artifact.media_type,
+                )
+                scan_artifacts.append(
+                    {
+                        "scanner": result.scanner,
+                        "artifact_type": artifact.artifact_type,
+                        "media_type": artifact.media_type,
+                        "stored": stored,
+                    }
+                )
+        _complete_job(
+            job,
+            inspected=inspected,
+            external_results=external_results,
+            scan_artifacts=scan_artifacts,
+            structural_duration_ms=structural_duration_ms,
+            started_at=started_at,
+        )
     except HTTPException as exc:
         _complete_invalid_archive(
             job,

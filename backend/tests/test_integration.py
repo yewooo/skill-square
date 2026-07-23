@@ -10,6 +10,8 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 
 from backend.integration import (
+    ALLOWED_SCOPES,
+    DynamicAnalysisCompleteRequest,
     IntegrationProblem,
     _idempotency_hash,
     _relative_path,
@@ -73,6 +75,27 @@ class IntegrationProtocolTests(unittest.TestCase):
         self.assertEqual(len(_idempotency_hash("stable-key-123")), 64)
         with self.assertRaises(IntegrationProblem):
             _idempotency_hash("short")
+
+    def test_dynamic_analysis_uses_narrow_machine_scopes_and_fixed_runner(self) -> None:
+        self.assertIn("dynamic_analysis:claim", ALLOWED_SCOPES)
+        self.assertIn("dynamic_analysis:complete", ALLOWED_SCOPES)
+        payload = DynamicAnalysisCompleteRequest(
+            status="completed",
+            artifact_digest="sha256:" + "a" * 64,
+            runner="opensandbox",
+            effective_isolation="container",
+            environment_digest="sha256:" + "b" * 64,
+            result_summary={"network_attempts": 0},
+        )
+        self.assertEqual(payload.runner, "opensandbox")
+        with self.assertRaises(Exception):
+            DynamicAnalysisCompleteRequest(
+                status="completed",
+                artifact_digest="sha256:" + "a" * 64,
+                runner="local",
+                effective_isolation="container",
+                environment_digest="sha256:" + "b" * 64,
+            )
 
     @patch("backend.integration.httpx.get")
     def test_private_key_jwt_requires_exact_string_audience(self, mocked_get) -> None:

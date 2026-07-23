@@ -13,7 +13,7 @@ from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from io import BytesIO
 from pathlib import Path
-from typing import Annotated, Callable
+from typing import Annotated, Any, Callable, Literal
 from urllib.parse import urlparse
 
 import httpx
@@ -43,6 +43,8 @@ ALLOWED_SCOPES = frozenset(
         "install_intent:cancel",
         "artifact:read",
         "artifact_trust:read",
+        "dynamic_analysis:claim",
+        "dynamic_analysis:complete",
     }
 )
 INTENT_TTL = timedelta(minutes=5)
@@ -180,6 +182,19 @@ class CancelRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     reason: str = Field(default="user_cancelled", min_length=1, max_length=80)
+
+
+class DynamicAnalysisCompleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["completed", "failed"]
+    artifact_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    runner: Literal["opensandbox"]
+    effective_isolation: Literal["container", "microvm_class"]
+    environment_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    result_summary: dict[str, Any] = Field(default_factory=dict)
+    failure_code: str | None = Field(default=None, max_length=100)
+    failure_message: str | None = Field(default=None, max_length=1000)
 
 
 def _now() -> datetime:
@@ -925,3 +940,200 @@ def cancel_install_intent(
             )
             conn.commit()
     return {"resolution_id": resolution_id, "status": "cancelled"}
+
+
+@router.post("/api/v1/integration/security/dynamic-analysis/claim")
+def claim_dynamic_analysis(
+    machine: Annotated[
+        MachineContext,
+        Depends(require_machine_scopes("dynamic_analysis:claim")),
+    ],
+) -> dict:
+    with connection() as conn:
+        with conn.transaction():
+            row = conn.execute(
+                """
+                select d.*, s.public_id as submission_public_id
+                from skill_square.security_dynamic_analysis_requests d
+                join skill_square.submissions s on s.id = d.submission_id
+                where (
+                  d.status = 'requested'
+                  or (d.status = 'running' and d.lease_expires_at <= now())
+                )
+                order by d.created_at, d.id
+                for update of d skip locked
+                limit 1
+                """
+            ).fetchone()
+            if not row:
+                return {"status": "idle"}
+            claimed = conn.execute(
+                """
+                update skill_square.security_dynamic_analysis_requests
+                set status = 'running', claimed_by_client_id = %s,
+                    attempts = attempts + 1,
+                    started_at = coalesce(started_at, now()),
+                    lease_expires_at = now() + interval '10 minutes',
+                    failure_code = null, failure_message = null
+                where id = %s
+                returning *
+                """,
+                (machine.client_id, row["id"]),
+            ).fetchone()
+            _audit(
+                conn,
+                "dynamic_analysis.claimed",
+                actor_type="machine",
+                client_id=machine.client_id,
+            )
+    settings = integration_settings()
+    return {
+        "status": "claimed",
+        "request_id": claimed["public_id"],
+        "submission_id": row["submission_public_id"],
+        "artifact_digest": _digest_label(claimed["artifact_sha256"]),
+        "artifact_url": (
+            f"{settings.api_origin}/api/v1/integration/security/"
+            f"dynamic-analysis/{claimed['public_id']}/artifact"
+        ),
+        "required_isolation": claimed["required_isolation"],
+        "runner": "opensandbox",
+        "execution_contract": {
+            "network": "deny",
+            "secrets": "deny",
+            "host_mounts": "deny",
+            "entrypoint": "scanner-owned",
+            "copy_mode": "copy-in-copy-out",
+        },
+        "lease_expires_at": claimed["lease_expires_at"],
+    }
+
+
+@router.get("/api/v1/integration/security/dynamic-analysis/{request_id}/artifact")
+def download_dynamic_analysis_artifact(
+    request_id: str,
+    machine: Annotated[
+        MachineContext,
+        Depends(require_machine_scopes("dynamic_analysis:claim")),
+    ],
+) -> StreamingResponse:
+    with connection() as conn:
+        row = conn.execute(
+            """
+            select d.public_id, d.artifact_sha256, d.status, d.claimed_by_client_id,
+                   d.lease_expires_at, s.archive_path, s.archive_storage_provider,
+                   s.archive_bucket, s.archive_object_key, s.archive_version_id,
+                   s.file_size_bytes
+            from skill_square.security_dynamic_analysis_requests d
+            join skill_square.submissions s on s.id = d.submission_id
+            where d.public_id = %s
+            """,
+            (request_id,),
+        ).fetchone()
+    if (
+        not row
+        or row["status"] != "running"
+        or row["claimed_by_client_id"] != machine.client_id
+        or not row["lease_expires_at"]
+        or row["lease_expires_at"] <= _now()
+    ):
+        raise IntegrationProblem(404, "dynamic_analysis_not_claimed", "动态分析任务不存在或租约已失效")
+    try:
+        content = _object_store().read_bytes(
+            object_ref_from_row(
+                dict(row),
+                prefix="archive",
+                legacy_field="archive_path",
+                digest_field="artifact_sha256",
+                size_field="file_size_bytes",
+            ),
+            expected_sha256=row["artifact_sha256"],
+        )
+    except ObjectStorageError as exc:
+        raise IntegrationProblem(503, "artifact_digest_mismatch", "动态分析制品读取失败") from exc
+    digest = base64.b64encode(bytes.fromhex(row["artifact_sha256"])).decode("ascii")
+    return StreamingResponse(
+        BytesIO(content),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{request_id}.zip"',
+            "Content-Length": str(len(content)),
+            "Cache-Control": "no-store",
+            "Pragma": "no-cache",
+            "Content-Digest": f"sha-256=:{digest}:",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.post("/api/v1/integration/security/dynamic-analysis/{request_id}/complete")
+def complete_dynamic_analysis(
+    request_id: str,
+    payload: DynamicAnalysisCompleteRequest,
+    machine: Annotated[
+        MachineContext,
+        Depends(require_machine_scopes("dynamic_analysis:complete")),
+    ],
+) -> dict:
+    encoded_summary = json.dumps(
+        payload.result_summary,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    if len(encoded_summary.encode("utf-8")) > 64 * 1024:
+        raise IntegrationProblem(422, "dynamic_analysis_result_too_large", "动态分析摘要不能超过 64 KiB")
+    with connection() as conn:
+        with conn.transaction():
+            row = conn.execute(
+                """
+                select *
+                from skill_square.security_dynamic_analysis_requests
+                where public_id = %s for update
+                """,
+                (request_id,),
+            ).fetchone()
+            if (
+                not row
+                or row["status"] != "running"
+                or row["claimed_by_client_id"] != machine.client_id
+            ):
+                raise IntegrationProblem(409, "dynamic_analysis_not_claimed", "动态分析任务未由当前 Agent 领取")
+            if payload.artifact_digest != _digest_label(row["artifact_sha256"]):
+                raise IntegrationProblem(409, "artifact_digest_mismatch", "动态分析结果不属于冻结制品")
+            if row["required_isolation"] == "microvm_class" and payload.effective_isolation != "microvm_class":
+                raise IntegrationProblem(409, "isolation_downgrade", "动态分析运行时发生隔离等级降级")
+            final_status = payload.status
+            failure_code = payload.failure_code
+            failure_message = payload.failure_message
+            if final_status == "failed" and not failure_code:
+                raise IntegrationProblem(422, "failure_code_required", "失败结果必须提供 failure_code")
+            updated = conn.execute(
+                """
+                update skill_square.security_dynamic_analysis_requests
+                set status = %s, result_summary = %s::jsonb,
+                    failure_code = %s, failure_message = %s,
+                    lease_expires_at = null, completed_at = now()
+                where id = %s
+                returning *
+                """,
+                (
+                    final_status,
+                    encoded_summary,
+                    failure_code,
+                    failure_message,
+                    row["id"],
+                ),
+            ).fetchone()
+            _audit(
+                conn,
+                "dynamic_analysis.completed" if final_status == "completed" else "dynamic_analysis.failed",
+                actor_type="machine",
+                client_id=machine.client_id,
+            )
+    return {
+        "request_id": updated["public_id"],
+        "status": updated["status"],
+        "artifact_digest": _digest_label(updated["artifact_sha256"]),
+        "completed_at": updated["completed_at"],
+    }

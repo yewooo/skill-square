@@ -1,0 +1,26 @@
+services:
+  clamav:
+    image: clamav/clamav:1.5.3_base@sha256:b2be682d7514281f20117fb8fe15a7f8da9e4f6ea0b4b819f6c74c84ce84d1d7
+    platform: linux/amd64
+    container_name: skill-square-clamav
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:13310:3310"
+    volumes:
+      - skill-square-clamav-db:/var/lib/clamav
+    environment:
+      CLAMAV_NO_FRESHCLAMD: "false"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/clamdcheck.sh"]
+      interval: 30s
+      timeout: 10s
+      retries: 10
+      start_period: 180s
+    deploy:
+      resources:
+        limits:
+          memory: 4G
+
+volumes:
+  skill-square-clamav-db:
+    name: skill-square-clamav-db

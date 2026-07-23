@@ -122,6 +122,27 @@ class LocalObjectStoreTests(unittest.TestCase):
             self.assertEqual(destination.read_bytes(), source.read_bytes())
             self.assertEqual(downloaded.sha256, stored.sha256)
 
+    def test_security_report_is_content_addressed_and_verifiable(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            content = b'{"bomFormat":"CycloneDX"}'
+            digest = hashlib.sha256(content).hexdigest()
+            store = SkillSquareObjectStore(
+                Path(directory),
+                ObjectStoreSettings("local", "", "us-east-1", "", "", "submissions", "artifacts"),
+            )
+            stored = store.put_security_report(
+                "sec_demo",
+                "cyclonedx_sbom",
+                content,
+                sha256=digest,
+                media_type="application/vnd.cyclonedx+json",
+            )
+            self.assertIn(digest, stored.object_key)
+            self.assertEqual(
+                store.read_bytes(stored, expected_sha256=digest),
+                content,
+            )
+
 
 class S3ObjectStorePolicyTests(unittest.TestCase):
     def setUp(self) -> None:

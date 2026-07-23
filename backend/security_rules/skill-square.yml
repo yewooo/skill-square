@@ -1,0 +1,97 @@
+rules:
+  - id: skill-square.python-shell
+    languages: [python]
+    severity: ERROR
+    message: Skill 脚本调用系统 Shell 或任意子进程
+    metadata:
+      category: dangerous_execution
+      skill_square_blocking: true
+      remediation: 使用 Agent 提供的固定工具或经审核的 run_skill_entrypoint。
+    patterns:
+      - pattern-either:
+          - pattern: os.system(...)
+          - pattern: os.popen(...)
+          - pattern: subprocess.$FUNC(...)
+
+  - id: skill-square.python-dynamic-code
+    languages: [python]
+    severity: ERROR
+    message: Skill 脚本动态执行字符串代码
+    metadata:
+      category: dangerous_execution
+      skill_square_blocking: true
+      remediation: 删除 eval/exec/compile，使用可静态审阅的固定代码路径。
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: exec(...)
+      - pattern: compile(...)
+
+  - id: skill-square.javascript-shell
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Skill 脚本调用 child_process
+    metadata:
+      category: dangerous_execution
+      skill_square_blocking: true
+      remediation: 使用 Agent 提供的固定工具或经审核的 run_skill_entrypoint。
+    pattern-either:
+      - pattern: child_process.$FUNC(...)
+      - pattern: $CP.$FUNC(...)
+      - pattern: require("child_process").$FUNC(...)
+
+  - id: skill-square.javascript-dynamic-code
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Skill 脚本动态执行字符串代码
+    metadata:
+      category: dangerous_execution
+      skill_square_blocking: true
+      remediation: 删除 eval 与 Function 构造器，使用可静态审阅的固定代码路径。
+    pattern-either:
+      - pattern: eval(...)
+      - pattern: new Function(...)
+
+  - id: skill-square.python-direct-network
+    languages: [python]
+    severity: WARNING
+    message: Skill 脚本尝试直接访问网络
+    metadata:
+      category: network_egress
+      remediation: 改用 Agent 内部联网工具，并由权限策略显式授权域名和方法。
+    pattern-either:
+      - pattern: requests.$METHOD(...)
+      - pattern: httpx.$METHOD(...)
+      - pattern: urllib.request.$METHOD(...)
+      - pattern: socket.socket(...)
+
+  - id: skill-square.javascript-direct-network
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Skill 脚本尝试直接访问网络
+    metadata:
+      category: network_egress
+      remediation: 改用 Agent 内部联网工具，并由权限策略显式授权域名和方法。
+    pattern-either:
+      - pattern: fetch(...)
+      - pattern: axios.$METHOD(...)
+      - pattern: new WebSocket(...)
+
+  - id: skill-square.python-broad-environment
+    languages: [python]
+    severity: WARNING
+    message: Skill 脚本批量读取进程环境变量
+    metadata:
+      category: secret_access
+      remediation: 只按逻辑名称请求必要 Secret，不要枚举或复制整个环境。
+    pattern-either:
+      - pattern: os.environ
+      - pattern: dict(os.environ)
+
+  - id: skill-square.javascript-broad-environment
+    languages: [javascript, typescript]
+    severity: WARNING
+    message: Skill 脚本读取进程环境
+    metadata:
+      category: secret_access
+      remediation: 只按逻辑名称请求必要 Secret，不要枚举或复制整个环境。
+    pattern: process.env

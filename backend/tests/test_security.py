@@ -3,8 +3,10 @@ from __future__ import annotations
 import asyncio
 import os
 import secrets
+import tempfile
 import unittest
 from io import BytesIO
+from pathlib import Path
 from unittest.mock import patch
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -14,12 +16,17 @@ from backend.archive import inspect_zip
 from backend.auth import Identity
 from backend.db import close_pool, connection, open_pool
 from backend.main import delete_submission, submit_zip
+from backend.provenance import verify_cosign_bundle
 from backend.security import (
     SecurityPolicyError,
     assert_submission_security_approvable,
     evaluate_structural_security,
 )
 from backend.security_worker import _required_scanners, process_once
+from backend.security_scanners import (
+    finding,
+    securely_extract,
+)
 
 
 def archive_bytes(*, script: str | None = None) -> bytes:
@@ -40,6 +47,54 @@ license: MIT
 
 
 class SecurityPolicyTests(unittest.TestCase):
+    def test_scanner_finding_never_requires_raw_evidence(self) -> None:
+        item = finding(
+            "gitleaks",
+            "generic-api-key",
+            "high",
+            "secret",
+            "制品疑似包含凭据",
+            file_path="scripts/main.py",
+            line_number=4,
+            evidence_redacted="Secret 与 Match 已隐藏。",
+            is_blocking=True,
+        )
+
+        self.assertNotIn("secret", item)
+        self.assertNotIn("match", item)
+        self.assertTrue(item["is_blocking"])
+        self.assertEqual(len(item["fingerprint"]), 64)
+
+    def test_secure_extraction_keeps_files_inside_scan_root(self) -> None:
+        content = archive_bytes(script="print('ok')\n")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp) / "artifact"
+            securely_extract(content, root)
+
+            self.assertTrue((root / "SKILL.md").is_file())
+            self.assertTrue((root / "scripts" / "main.py").is_file())
+            self.assertEqual((root / "scripts" / "main.py").stat().st_mode & 0o777, 0o400)
+
+    def test_cosign_verification_fails_closed_without_trusted_identity(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "SKILL_SQUARE_COSIGN_CERTIFICATE_IDENTITY_REGEXP": "",
+                "SKILL_SQUARE_COSIGN_CERTIFICATE_OIDC_ISSUER": "",
+            },
+            clear=False,
+        ):
+            _, verification = verify_cosign_bundle(
+                archive_bytes(),
+                b'{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json"}',
+            )
+
+        self.assertEqual(verification.status, "failed")
+        self.assertEqual(
+            verification.failure_code,
+            "trusted_identity_not_configured",
+        )
+
     def test_clean_instruction_skill_passes_structural_policy(self) -> None:
         evaluation = evaluate_structural_security(inspect_zip(archive_bytes()))
 
@@ -118,6 +173,7 @@ class SecurityPolicyTests(unittest.TestCase):
                 "gitleaks",
                 "semgrep",
                 "osv-scanner",
+                "syft",
             },
         )
 

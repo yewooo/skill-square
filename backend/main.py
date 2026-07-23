@@ -5,6 +5,7 @@ import mimetypes
 import os
 import re
 import secrets
+import time
 from io import BytesIO
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -34,7 +35,9 @@ from backend.object_store import (
     object_ref_from_row,
 )
 from backend.repository import RepositorySyncError, materialize_github_repository
+from backend.provenance import MAX_COSIGN_BUNDLE_BYTES, verify_cosign_bundle
 from backend.security import (
+    SECURITY_POLICY_VERSION,
     SecurityPolicyError,
     assert_submission_security_approvable,
     load_security_report,
@@ -42,6 +45,7 @@ from backend.security import (
     public_security_summary,
     queue_security_scan,
 )
+from backend.security_scanners import cached_scanner_health
 from backend.storage_lifecycle import (
     bind_ready_object,
     mark_object_deleted,
@@ -73,7 +77,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="Skill Square API",
-    version="0.16.0",
+    version="0.17.0",
     description="Open-source Agent Skill discovery, creation, submission, review and download API.",
     lifespan=lifespan,
 )
@@ -2255,22 +2259,34 @@ def get_public_artifact_security_summary(artifact_version_id: str) -> dict:
     with connection() as conn:
         row = conn.execute(
             """
-            select v.submission_id
+            select v.submission_id, v.distribution_status, v.revocation_status,
+                   v.revoked_at, v.published_artifact_sha256
             from skill_square.skill_artifact_versions v
             where v.public_id = %s
-              and v.distribution_status = 'published'
-              and v.revocation_status = 'active'
             """,
             (artifact_version_id,),
         ).fetchone()
         if not row:
-            raise HTTPException(status_code=404, detail="Skill 版本不存在或不可用")
+            raise HTTPException(status_code=404, detail="Skill 版本不存在")
         report = load_security_report(
             conn,
             submission_id=row["submission_id"],
         )
     return {
         "artifact_version_id": artifact_version_id,
+        "artifact_digest": _digest_label(row["published_artifact_sha256"]),
+        "distribution_status": row["distribution_status"],
+        "revocation_status": row["revocation_status"],
+        "revoked_at": row["revoked_at"],
+        "runtime_load_allowed": (
+            row["distribution_status"] == "published"
+            and row["revocation_status"] == "active"
+            and bool(
+                report
+                and report["status"] == "completed"
+                and report["verdict"] in {"passed", "review_required"}
+            )
+        ),
         **public_security_summary(report),
     }
 
@@ -2574,6 +2590,164 @@ def my_submission_security_report(
             include_history=True,
         )
     return report or _pending_security_report(dict(submission))
+
+
+def _security_scan_artifact_response(row: dict) -> StreamingResponse:
+    reference = StoredObject(
+        provider=row["storage_provider"],
+        bucket=row["bucket"],
+        object_key=row["object_key"],
+        version_id=row["version_id"],
+        sha256=row["sha256"],
+        size_bytes=row["size_bytes"],
+    )
+    try:
+        content = _object_store().read_bytes(reference, expected_sha256=row["sha256"])
+    except ObjectStorageError as exc:
+        raise HTTPException(status_code=503, detail="安全报告对象读取失败") from exc
+    content_digest = base64.b64encode(bytes.fromhex(row["sha256"])).decode("ascii")
+    filename = f"{row['artifact_type']}-{row['sha256'][:12]}.json"
+    return StreamingResponse(
+        BytesIO(content),
+        media_type=row["media_type"],
+        headers={
+            "Content-Disposition": f'attachment; filename="{filename}"',
+            "Content-Length": str(len(content)),
+            "Content-Digest": f"sha-256=:{content_digest}:",
+            "Cache-Control": "private, no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@app.get("/api/me/submissions/{public_id}/security-artifacts/{artifact_type}")
+def download_my_security_artifact(
+    public_id: str,
+    artifact_type: str,
+    identity: Annotated[Identity, Depends(get_identity)],
+) -> StreamingResponse:
+    with connection() as conn:
+        row = conn.execute(
+            """
+            select a.*
+            from skill_square.submissions s
+            join skill_square.security_scan_runs r on r.id = s.latest_security_scan_run_id
+            join skill_square.security_scan_artifacts a on a.scan_run_id = r.id
+            where s.public_id = %s and s.submitter_id = %s
+              and a.artifact_type = %s
+            """,
+            (public_id, identity.id, artifact_type),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="安全报告对象不存在")
+    return _security_scan_artifact_response(dict(row))
+
+
+@app.post("/api/me/submissions/{public_id}/attestations/cosign")
+async def upload_cosign_attestation(
+    public_id: str,
+    identity: Annotated[Identity, Depends(get_identity)],
+    bundle_file: UploadFile = File(...),
+) -> dict:
+    bundle_bytes = await bundle_file.read(MAX_COSIGN_BUNDLE_BYTES + 1)
+    if len(bundle_bytes) > MAX_COSIGN_BUNDLE_BYTES:
+        raise HTTPException(status_code=413, detail="Cosign bundle 不能超过 1 MiB")
+    with connection() as conn:
+        submission = conn.execute(
+            """
+            select *
+            from skill_square.submissions
+            where public_id = %s and submitter_id = %s
+            """,
+            (public_id, identity.id),
+        ).fetchone()
+    if not submission:
+        raise HTTPException(status_code=404, detail="提交不存在")
+    if not submission["artifact_sha256"]:
+        raise HTTPException(status_code=409, detail="提交没有固定制品")
+    try:
+        reference = object_ref_from_row(
+            submission,
+            prefix="archive",
+            legacy_field="archive_path",
+            digest_field="artifact_sha256",
+            size_field="file_size_bytes",
+        )
+        artifact = _object_store().read_bytes(
+            reference,
+            expected_sha256=submission["artifact_sha256"],
+        )
+        bundle, verification = verify_cosign_bundle(artifact, bundle_bytes)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except ObjectStorageError as exc:
+        raise HTTPException(status_code=503, detail="无法读取固定制品") from exc
+    bundle_sha256 = hashlib.sha256(bundle_bytes).hexdigest()
+    attestation_id = "att_" + secrets.token_urlsafe(18).replace("-", "").replace("_", "")[:24]
+    with connection() as conn:
+        with conn.transaction():
+            row = conn.execute(
+                """
+                insert into skill_square.security_attestations (
+                  public_id, submission_id, artifact_sha256, attestation_type,
+                  verification_status, verifier, verifier_version, bundle_sha256,
+                  bundle, verified_identity, verified_issuer, verification_summary,
+                  failure_code, failure_message, created_by_id, verified_at
+                ) values (
+                  %s, %s, %s, 'cosign_bundle', %s, %s, %s, %s,
+                  %s::jsonb, %s, %s, %s::jsonb, %s, %s, %s,
+                  case when %s = 'verified' then now() else null end
+                )
+                on conflict (submission_id, artifact_sha256, attestation_type) do update
+                set public_id = excluded.public_id,
+                    verification_status = excluded.verification_status,
+                    verifier = excluded.verifier,
+                    verifier_version = excluded.verifier_version,
+                    bundle_sha256 = excluded.bundle_sha256,
+                    bundle = excluded.bundle,
+                    verified_identity = excluded.verified_identity,
+                    verified_issuer = excluded.verified_issuer,
+                    verification_summary = excluded.verification_summary,
+                    failure_code = excluded.failure_code,
+                    failure_message = excluded.failure_message,
+                    created_by_id = excluded.created_by_id,
+                    verified_at = excluded.verified_at
+                returning *
+                """,
+                (
+                    attestation_id,
+                    submission["id"],
+                    submission["artifact_sha256"],
+                    verification.status,
+                    verification.verifier,
+                    verification.verifier_version,
+                    bundle_sha256,
+                    json.dumps(bundle, ensure_ascii=False),
+                    verification.identity,
+                    verification.issuer,
+                    json.dumps(verification.summary, ensure_ascii=False),
+                    verification.failure_code,
+                    verification.failure_message,
+                    identity.id,
+                    verification.status,
+                ),
+            ).fetchone()
+    return {
+        "attestation_id": row["public_id"],
+        "artifact_digest": _digest_label(row["artifact_sha256"]),
+        "attestation_type": row["attestation_type"],
+        "verification_status": row["verification_status"],
+        "verifier": row["verifier"],
+        "verifier_version": row["verifier_version"],
+        "bundle_digest": _digest_label(row["bundle_sha256"]),
+        "verified_identity": row["verified_identity"],
+        "verified_issuer": row["verified_issuer"],
+        "failure": (
+            {"code": row["failure_code"], "message": row["failure_message"]}
+            if row["failure_code"]
+            else None
+        ),
+    }
 
 
 @app.patch("/api/submissions/{public_id}")
@@ -3018,6 +3192,28 @@ def admin_submission_security_report(
     return report or _pending_security_report(dict(submission))
 
 
+@app.get("/api/admin/submissions/{public_id}/security-artifacts/{artifact_type}")
+def download_admin_security_artifact(
+    public_id: str,
+    artifact_type: str,
+    _: Annotated[Identity, Depends(require_admin)],
+) -> StreamingResponse:
+    with connection() as conn:
+        row = conn.execute(
+            """
+            select a.*
+            from skill_square.submissions s
+            join skill_square.security_scan_runs r on r.id = s.latest_security_scan_run_id
+            join skill_square.security_scan_artifacts a on a.scan_run_id = r.id
+            where s.public_id = %s and a.artifact_type = %s
+            """,
+            (public_id, artifact_type),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="安全报告对象不存在")
+    return _security_scan_artifact_response(dict(row))
+
+
 @app.post("/api/admin/submissions/{public_id}/security-rescan", status_code=202)
 def admin_rescan_submission(
     public_id: str,
@@ -3044,6 +3240,150 @@ def admin_rescan_submission(
                 include_history=True,
             )
     return report or _pending_security_report(updated)
+
+
+@app.get("/api/admin/security/health")
+def admin_security_health(
+    _: Annotated[Identity, Depends(require_admin)],
+) -> dict:
+    rules_path = PROJECT_ROOT / "backend" / "security_rules" / "skill-square.yml"
+    configured = {
+        item.strip()
+        for item in os.getenv(
+            "SKILL_SQUARE_SECURITY_ENABLED_SCANNERS",
+            "clamav,gitleaks,semgrep,osv-scanner,syft",
+        ).split(",")
+        if item.strip()
+    }
+    with connection() as conn:
+        queue = conn.execute(
+            """
+            select
+              count(*) filter (where status = 'queued') as queued,
+              count(*) filter (where status = 'running') as running,
+              count(*) filter (where status = 'failed') as failed,
+              min(next_attempt_at) filter (where status = 'queued') as oldest_due_at
+            from skill_square.security_scan_jobs
+            """
+        ).fetchone()
+        latest = conn.execute(
+            """
+            select max(completed_at) as last_completed_at,
+                   count(*) filter (
+                     where status = 'completed' and completed_at > now() - interval '24 hours'
+                   ) as completed_24h,
+                   count(*) filter (
+                     where status = 'failed' and completed_at > now() - interval '24 hours'
+                   ) as failed_24h
+            from skill_square.security_scan_runs
+            """
+        ).fetchone()
+    scanners = [
+        {
+            "scanner": "skill-square-archive",
+            "status": "ready",
+            "version": "1.0.0",
+        },
+        *[
+        cached_scanner_health(
+            scanner,
+            str(rules_path),
+            int(time.time() // 30),
+        )
+        for scanner in sorted(configured)
+        if scanner != "skill-square-archive"
+        ],
+    ]
+    required = {
+        item.strip()
+        for item in os.getenv("SKILL_SQUARE_SECURITY_REQUIRED_SCANNERS", "").split(",")
+        if item.strip()
+    }
+    if os.getenv("SKILL_SQUARE_ENV", "development").strip().lower() == "production":
+        required |= {
+            "clamav",
+            "gitleaks",
+            "semgrep",
+            "osv-scanner",
+            "syft",
+            "skill-square-archive",
+        }
+    ready_scanners = {
+        item["scanner"] for item in scanners if item["status"] == "ready"
+    }
+    unavailable_required = sorted(required - ready_scanners)
+    return {
+        "status": "degraded" if unavailable_required else "ready",
+        "policy_version": SECURITY_POLICY_VERSION,
+        "required_scanners": sorted(required),
+        "unavailable_required_scanners": unavailable_required,
+        "queue": dict(queue),
+        "activity": dict(latest),
+        "scanners": scanners,
+    }
+
+
+@app.post("/api/admin/submissions/{public_id}/dynamic-analysis", status_code=202)
+def request_dynamic_analysis(
+    public_id: str,
+    admin: Annotated[Identity, Depends(require_admin)],
+    required_isolation: Literal["container", "microvm_class"] = "container",
+) -> dict:
+    with connection() as conn:
+        with conn.transaction():
+            submission = conn.execute(
+                "select * from skill_square.submissions where public_id = %s for update",
+                (public_id,),
+            ).fetchone()
+            if not submission:
+                raise HTTPException(status_code=404, detail="提交不存在")
+            if not submission["artifact_sha256"]:
+                raise HTTPException(status_code=409, detail="提交没有固定制品")
+            request_id = "dyn_" + secrets.token_urlsafe(18).replace("-", "").replace("_", "")[:24]
+            row = conn.execute(
+                """
+                insert into skill_square.security_dynamic_analysis_requests (
+                  public_id, submission_id, artifact_sha256, required_isolation,
+                  policy_version, requested_by_id
+                ) values (%s, %s, %s, %s, %s, %s)
+                on conflict (submission_id, artifact_sha256) do update
+                set required_isolation = excluded.required_isolation,
+                    status = case
+                      when skill_square.security_dynamic_analysis_requests.status in ('completed', 'failed', 'cancelled')
+                      then 'requested'
+                      else skill_square.security_dynamic_analysis_requests.status
+                    end,
+                    result_summary = case
+                      when skill_square.security_dynamic_analysis_requests.status in ('completed', 'failed', 'cancelled')
+                      then '{}'::jsonb
+                      else skill_square.security_dynamic_analysis_requests.result_summary
+                    end,
+                    failure_code = null, failure_message = null,
+                    completed_at = case
+                      when skill_square.security_dynamic_analysis_requests.status in ('completed', 'failed', 'cancelled')
+                      then null
+                      else skill_square.security_dynamic_analysis_requests.completed_at
+                    end
+                returning *
+                """,
+                (
+                    request_id,
+                    submission["id"],
+                    submission["artifact_sha256"],
+                    required_isolation,
+                    SECURITY_POLICY_VERSION,
+                    admin.id,
+                ),
+            ).fetchone()
+    return {
+        "request_id": row["public_id"],
+        "status": row["status"],
+        "runner": row["runner"],
+        "required_isolation": row["required_isolation"],
+        "artifact_digest": _digest_label(row["artifact_sha256"]),
+        "execution_policy": "default-deny",
+        "note": "仅 OpenSandbox 服务身份可领取；Square API 不直接执行 Skill。",
+    }
 
 
 def _mark_repository_sync_failed(submission_id: int, admin_id: int, message: str) -> None:

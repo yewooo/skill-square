@@ -76,6 +76,7 @@ const adminEventLabels = {
   security_scan_completed: '安全扫描完成',
   security_scan_failed: '安全扫描失败',
   security_rescan_requested: '请求重新扫描',
+  security_revoked: '安全撤销发布',
 }
 
 const securityStatusMeta = {
@@ -161,17 +162,18 @@ function FileList({ files }) {
   </div>
 }
 
-function RiskPanel({ detail, report, onRescan, busy }) {
+function RiskPanel({ detail, report, onRescan, onDynamicAnalysis, busy }) {
   const scan = detail.scan_summary || {}
   const permissions = detail.metadata?.declared_permissions || []
   const findings = report?.findings || []
   const stages = report?.summary?.stages || {}
+  const sbom = report?.scan_artifacts?.find((item) => item.artifact_type === 'cyclonedx_sbom')
   const [securityLabel, securityTone] = securityStatusMeta[detail.security_status] || ['尚未扫描', 'neutral']
   return <>
     <section className={`security-report-banner ${securityTone}`}>
       <span>{['queued', 'running'].includes(detail.security_status) ? <LoaderCircle className="spin" size={20} /> : detail.security_status === 'passed' ? <ShieldCheck size={20} /> : <ShieldAlert size={20} />}</span>
       <div><b>{securityLabel}</b><p>{report?.scan_run_id ? `策略 ${report.policy_version} · 风险等级 ${report.risk_level}` : '还没有与当前制品摘要绑定的安全报告。'}</p></div>
-      <button type="button" disabled={busy || ['queued', 'running'].includes(detail.security_status)} onClick={onRescan}><RefreshCw size={15} />重新扫描</button>
+      <div className="security-report-actions"><button type="button" disabled={busy || ['queued', 'running'].includes(detail.security_status)} onClick={onRescan}><RefreshCw size={15} />重新扫描</button><button type="button" disabled={busy || !detail.artifact_sha256} onClick={onDynamicAnalysis}><ShieldCheck size={15} />动态分析</button></div>
     </section>
     <div className="security-stage-grid">
       {[
@@ -180,8 +182,12 @@ function RiskPanel({ detail, report, onRescan, busy }) {
         ['secrets', '密钥泄漏'],
         ['static_analysis', '代码分析'],
         ['dependencies', '依赖漏洞'],
+        ['sbom', 'SBOM 清单'],
       ].map(([key, label]) => <span key={key}><small>{label}</small><b>{stages[key] || '等待接入'}</b></span>)}
+      <span><small>来源证明</small><b>{report?.attestations?.some((item) => item.verification_status === 'verified') ? 'verified' : 'not_provided'}</b></span>
+      <span><small>隔离动态分析</small><b>{report?.dynamic_analysis?.status || 'not_requested'}</b></span>
     </div>
+    {sbom ? <div className="security-artifact-row"><Package size={15} /><span><b>CycloneDX SBOM</b><small>{sbom.digest} · {formatBytes(sbom.size_bytes)}</small></span><a href={`/api/admin/submissions/${detail.public_id}/security-artifacts/${sbom.artifact_type}`}>下载</a></div> : null}
     <div className="risk-layout">
     <section className="risk-block"><h3><Gauge size={18} />结构扫描摘要</h3><div className="scan-list">
       <span><CheckCircle2 />SKILL.md 可解析<em>通过</em></span>
@@ -237,6 +243,7 @@ export default function AdminPage() {
   const [scriptRuntimeEnabled, setScriptRuntimeEnabled] = useState(false)
   const [approvedEntrypointIds, setApprovedEntrypointIds] = useState([])
   const [environmentDigest, setEnvironmentDigest] = useState('')
+  const [securityHealth, setSecurityHealth] = useState(null)
 
   const loadNotifications = useCallback(() => api('/api/admin/submissions/notifications', {}, 'admin')
     .then((payload) => setUnread(payload.unread || {}))
@@ -276,6 +283,14 @@ export default function AdminPage() {
     const timer = window.setInterval(loadNotifications, 15000)
     return () => window.clearInterval(timer)
   }, [loadNotifications])
+  useEffect(() => {
+    const loadHealth = () => api('/api/admin/security/health', {}, 'admin')
+      .then(setSecurityHealth)
+      .catch(() => setSecurityHealth(null))
+    loadHealth()
+    const timer = window.setInterval(loadHealth, 30000)
+    return () => window.clearInterval(timer)
+  }, [])
   useEffect(() => {
     if (!selected) return
     Promise.all([
@@ -353,6 +368,21 @@ export default function AdminPage() {
     }
   }
 
+  const requestDynamicAnalysis = async () => {
+    setBusy(true)
+    try {
+      const result = await api(`/api/admin/submissions/${detail.public_id}/dynamic-analysis`, { method: 'POST' }, 'admin')
+      setNotice(result.status === 'requested' ? '已进入 OpenSandbox 动态分析队列' : `动态分析状态：${result.status}`)
+      const report = await api(`/api/admin/submissions/${detail.public_id}/security-report`, {}, 'admin')
+      setSecurityReport(report)
+    } catch (error) {
+      setNotice(`error:${error.message}`)
+    } finally {
+      setBusy(false)
+      window.setTimeout(() => setNotice(''), 3500)
+    }
+  }
+
   const decide = async (decision) => {
     if (!comment.trim()) { setNotice('error:请填写审核意见'); return }
     if (decision === 'approve' && detail.source_type === 'repository' && detail.repository_sync_status !== 'synced') {
@@ -398,7 +428,7 @@ export default function AdminPage() {
   return <div className="admin-shell">
     <AdminSidebar activeStatus={status} unread={unread} onChange={changeStatus} />
     <main className="admin-main">
-      <header className="admin-topbar"><div><h1>人工审核</h1><p>检查来源、文件、权限与许可证后再决定是否公开。</p></div><label><Search size={17} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索提交编号或名称" /></label></header>
+      <header className="admin-topbar"><div><h1>人工审核</h1><p>检查来源、文件、权限与许可证后再决定是否公开。</p></div><div className="admin-topbar-actions">{securityHealth ? <span className={`scanner-health ${securityHealth.status}`} title={securityHealth.unavailable_required_scanners?.length ? `不可用：${securityHealth.unavailable_required_scanners.join('、')}` : `策略 ${securityHealth.policy_version}`}><ShieldCheck size={15} />扫描服务{securityHealth.status === 'ready' ? '正常' : '降级'}</span> : null}<label><Search size={17} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索提交编号或名称" /></label></div></header>
       <div className="admin-workspace">
         <section className="review-queue"><header><div><h2>{activeLabel}</h2><span>{queue.length}</span></div><button><Archive size={16} />按更新时间</button></header><QueueFilters filters={filters} onChange={changeFilter} onReset={() => setFilters(emptyFilters)} /><div className="queue-scroll">{queue.length ? queue.map((item) => <QueueCard key={item.public_id} item={item} selected={selected === item.public_id} onClick={() => setSelected(item.public_id)} />) : <div className="queue-empty"><CheckCircle2 size={26} /><b>当前列表为空</b><small>切换状态或清除搜索、筛选条件后再试。</small></div>}</div></section>
         <section className="review-inspector">
@@ -407,7 +437,7 @@ export default function AdminPage() {
             <div className="inspector-summary"><p>{detail.description}</p><dl><div><dt>提交人</dt><dd>{detail.submitter_name}<small>{detail.submitter_email}</small></dd></div><div><dt>版本 / 许可</dt><dd>v{detail.version}<small>{detail.license}</small></dd></div><div><dt>来源</dt><dd>{detail.source_type === 'zip' ? detail.original_filename : '公开仓库'}<small>{detail.source_type === 'zip' ? formatBytes(detail.file_size_bytes) : detail.source_subpath || detail.source_url}</small></dd></div><div><dt>类型</dt><dd>{detail.skill_type}<small>{detail.category}</small></dd></div></dl></div>
             <RepositorySyncBanner detail={detail} />
             <div className="inspector-tabs"><button className={tab === 'files' ? 'active' : ''} onClick={() => setTab('files')}>文件结构 <span>{detail.scan_summary?.file_count || detail.files?.length || 0}</span></button><button className={tab === 'risk' ? 'active' : ''} onClick={() => setTab('risk')}>安全报告 {findingCount > 0 ? <span className="attention">{findingCount}</span> : <span>0</span>}</button><button className={tab === 'history' ? 'active' : ''} onClick={() => setTab('history')}>审核记录 <span>{detail.events?.length || 0}</span></button></div>
-            <div className="inspector-body">{tab === 'files' ? <FileList files={detail.files || []} /> : tab === 'risk' ? <><RiskPanel detail={detail} report={securityReport} onRescan={rescanSecurity} busy={busy} /><ScriptRuntimeApproval detail={detail} enabled={scriptRuntimeEnabled} onEnabledChange={setScriptRuntimeEnabled} selectedIds={approvedEntrypointIds} onSelectedIdsChange={setApprovedEntrypointIds} environmentDigest={environmentDigest} onEnvironmentDigestChange={setEnvironmentDigest} /></> : <div className="review-history">{detail.events?.length ? detail.events.map((item, index) => <div key={`${item.created_at}-${index}`}><History size={18} /><span><b>{item.actor_name} · {adminEventLabels[item.event_type] || item.event_type}</b><p>{item.comment || `${item.from_status || '创建'} → ${item.to_status || '结束'}`}</p><small>{formatDate(item.created_at)}</small></span></div>) : <div className="queue-empty"><History size={24} /><b>暂无审核记录</b></div>}</div>}</div>
+            <div className="inspector-body">{tab === 'files' ? <FileList files={detail.files || []} /> : tab === 'risk' ? <><RiskPanel detail={detail} report={securityReport} onRescan={rescanSecurity} onDynamicAnalysis={requestDynamicAnalysis} busy={busy} /><ScriptRuntimeApproval detail={detail} enabled={scriptRuntimeEnabled} onEnabledChange={setScriptRuntimeEnabled} selectedIds={approvedEntrypointIds} onSelectedIdsChange={setApprovedEntrypointIds} environmentDigest={environmentDigest} onEnvironmentDigestChange={setEnvironmentDigest} /></> : <div className="review-history">{detail.events?.length ? detail.events.map((item, index) => <div key={`${item.created_at}-${index}`}><History size={18} /><span><b>{item.actor_name} · {adminEventLabels[item.event_type] || item.event_type}</b><p>{item.comment || `${item.from_status || '创建'} → ${item.to_status || '结束'}`}</p><small>{formatDate(item.created_at)}</small></span></div>) : <div className="queue-empty"><History size={24} /><b>暂无审核记录</b></div>}</div>}</div>
             {['pending_review', 'approved', 'unpublished'].includes(detail.status) ? <footer className="review-footer"><label>{detail.status === 'approved' ? '下架原因' : detail.status === 'unpublished' ? '恢复说明' : '审核意见'}<textarea rows="2" value={comment} onChange={(e) => setComment(e.target.value)} placeholder={detail.status === 'pending_review' ? '必填：说明批准、拒绝或退回修改的依据' : '填写本次操作说明'} /></label><div>
               {detail.status === 'pending_review' && <>
                 {detail.source_type === 'repository' && detail.repository_sync_status !== 'synced' && <button className="review-button sync" disabled={busy} onClick={syncRepository}>{busy ? <LoaderCircle className="spin" size={17} /> : <RefreshCw size={17} />}同步并固定 commit</button>}
