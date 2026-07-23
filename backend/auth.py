@@ -14,7 +14,7 @@ from urllib.parse import urlencode, urlparse
 
 import httpx
 import jwt
-from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from jwt.algorithms import RSAAlgorithm
 from pydantic import BaseModel
@@ -26,6 +26,7 @@ SESSION_COOKIE_NAME = "skill_square_session"
 CSRF_COOKIE_NAME = "skill_square_csrf"
 CSRF_HEADER_NAME = "X-CSRF-Token"
 SESSION_DAYS = 7
+SESSION_LAST_SEEN_WRITE_INTERVAL = timedelta(minutes=5)
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 router = APIRouter()
 
@@ -177,14 +178,18 @@ def _load_session_identity(request: Request) -> Identity | None:
         row = conn.execute(
             """
             select u.id, u.public_id, u.external_user_id, u.issuer, u.subject, u.email,
-                   u.display_name, u.avatar_url, u.role, s.id as session_id
+                   u.display_name, u.avatar_url, u.role, s.id as session_id,
+                   s.last_seen_at
             from skill_square.web_sessions s
             join skill_square.app_users u on u.id = s.user_id
             where s.token_hash = %s and s.revoked_at is null and s.expires_at > now()
             """,
             (_token_hash(token),),
         ).fetchone()
-        if row:
+        if row and (
+            row["last_seen_at"] is None
+            or datetime.now(UTC) - row["last_seen_at"] >= SESSION_LAST_SEEN_WRITE_INTERVAL
+        ):
             conn.execute(
                 "update skill_square.web_sessions set last_seen_at = now() where id = %s",
                 (row["session_id"],),
@@ -194,6 +199,7 @@ def _load_session_identity(request: Request) -> Identity | None:
         return None
     row = dict(row)
     row.pop("session_id", None)
+    row.pop("last_seen_at", None)
     return Identity(**row)
 
 
@@ -204,10 +210,6 @@ def _require_session_csrf(request: Request) -> None:
     header = request.headers.get(CSRF_HEADER_NAME, "")
     if not cookie or not header or not secrets.compare_digest(cookie, header):
         raise HTTPException(status_code=403, detail="CSRF 校验失败")
-
-
-def _demo_auth_enabled() -> bool:
-    return os.getenv("SKILL_SQUARE_DEMO_AUTH", "0").strip() == "1"
 
 
 def _trust_agent_admin_role() -> bool:
@@ -228,34 +230,12 @@ def _square_role_from_claims(claims: dict) -> Literal["user", "admin"]:
 
 def get_identity(
     request: Request,
-    x_demo_user: Annotated[str | None, Header(alias="X-Demo-User")] = None,
-    x_demo_role: Annotated[str | None, Header(alias="X-Demo-Role")] = None,
 ) -> Identity:
     identity = _load_session_identity(request)
     if identity is not None:
         _require_session_csrf(request)
         return identity
-    if not _demo_auth_enabled():
-        raise HTTPException(status_code=401, detail="请先使用 Agent 账号登录")
-    role = "admin" if x_demo_role == "admin" else "user"
-    external_id = x_demo_user or ("demo-admin" if role == "admin" else "demo-user")
-    email = "admin@skillsquare.local" if role == "admin" else "demo.user@skillsquare.local"
-    display_name = "审核管理员" if role == "admin" else "演示用户"
-    issuer = "urn:skill-square:demo"
-    with connection() as conn:
-        row = conn.execute(
-            """
-            insert into skill_square.app_users
-              (external_user_id, identity_source, issuer, subject, email, display_name, role)
-            values (%s, 'demo', %s, %s, %s, %s, %s)
-            on conflict (issuer, subject) do update
-            set email = excluded.email, display_name = excluded.display_name, role = excluded.role
-            returning id, public_id, external_user_id, issuer, subject, email, display_name, avatar_url, role
-            """,
-            (external_id, issuer, external_id, email, display_name, role),
-        ).fetchone()
-        conn.commit()
-    return Identity(**row)
+    raise HTTPException(status_code=401, detail="请先使用 Agent 账号登录")
 
 
 @router.get("/auth/agent/start")

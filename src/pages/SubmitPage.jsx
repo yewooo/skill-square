@@ -10,7 +10,6 @@ import {
   GitBranch,
   Github,
   Info,
-  LayoutGrid,
   LoaderCircle,
   PackageCheck,
   Send,
@@ -140,14 +139,22 @@ export default function SubmitPage() {
   const [submissionStatus, setSubmissionStatus] = useState(statusLabels[requestedStatus] ? requestedStatus : '')
   const [mode, setMode] = useState('zip')
   const [file, setFile] = useState(null)
-  const [accepted, setAccepted] = useState(true)
+  const [accepted, setAccepted] = useState(false)
   const [busy, setBusy] = useState(false)
   const [rows, setRows] = useState([])
   const [rowsLoading, setRowsLoading] = useState(true)
   const [rowsError, setRowsError] = useState('')
   const [notice, setNotice] = useState('')
   const [activeSubmission, setActiveSubmission] = useState(null)
-  const [form, setForm] = useState({ title: '深度研究工具包', description: '自动化网页检索、抓取与分析，生成可追溯的研究报告。', category: '数据分析', license: 'MIT', version: '0.9.0', repository_url: 'https://github.com/open-research/agent-skills', source_subpath: 'skills/deep-research' })
+  const [form, setForm] = useState({
+    title: '',
+    description: '',
+    category: '效率工具',
+    license: 'MIT',
+    version: '0.1.0',
+    repository_url: '',
+    source_subpath: '',
+  })
 
   const refresh = () => {
     setRowsLoading(true)
@@ -162,7 +169,6 @@ export default function SubmitPage() {
   }
   useEffect(() => {
     refresh()
-    fetch('/sample-skill.zip').then((response) => response.blob()).then((blob) => setFile(new File([blob], 'research-toolkit.zip', { type: 'application/zip' }))).catch(() => {})
   }, [])
   useEffect(() => {
     if (rowsLoading || window.location.hash !== '#my-submissions') return undefined
@@ -223,7 +229,6 @@ export default function SubmitPage() {
             <div><Info size={20} /><span><b>提交不会立即公开</b><p>所有新内容先进入隔离扫描，再由管理员审核；未完善的 Skill 可以先存草稿。</p></span></div>
             <div><FileText size={20} /><span><b>Skill 不只是 MD</b><p>我们同时接收脚本、依赖、参考资料和静态资源，并逐项展示。</p></span></div>
             <div><ShieldCheck size={20} /><span><b>来源与风险透明</b><p>公开来源、许可证、文件摘要和扫描结果都会保留。</p></span></div>
-            <a href="/admin"><LayoutGrid size={17} />查看管理员审核 Demo</a>
           </aside>
         </div>
         <SubmissionTable rows={visibleRows} onOpen={setActiveSubmission} loading={rowsLoading} error={rowsError} onRetry={refresh} activeStatus={submissionStatus} onClearStatus={clearSubmissionStatus} />

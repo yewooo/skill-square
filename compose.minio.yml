@@ -53,6 +53,10 @@ services:
         mc admin policy create local skill-square-app /policies/skill-square-app.json
         mc admin policy attach local skill-square-app --user "$${SKILL_SQUARE_MINIO_ACCESS_KEY}"
 
+        mc admin user add local "$${SKILL_SQUARE_WORKER_MINIO_ACCESS_KEY}" "$${SKILL_SQUARE_WORKER_MINIO_SECRET_KEY}"
+        mc admin policy create local skill-square-security-worker /policies/skill-square-security-worker.json
+        mc admin policy attach local skill-square-security-worker --user "$${SKILL_SQUARE_WORKER_MINIO_ACCESS_KEY}"
+
         mc admin user add local "$${AGENT_MINIO_ACCESS_KEY}" "$${AGENT_MINIO_SECRET_KEY}"
         mc admin policy create local agent-app /policies/agent-app.json
         mc admin policy attach local agent-app --user "$${AGENT_MINIO_ACCESS_KEY}"

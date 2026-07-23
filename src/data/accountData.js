@@ -21,8 +21,8 @@ export function accountAvatarLabel(identity) {
   return identity?.display_name?.trim()?.slice(0, 1)?.toUpperCase() || '我'
 }
 
-export function identitySourceLabel(identity) {
-  return identity?.issuer?.startsWith('urn:skill-square:demo') ? '本地演示身份' : '来自 Agent 账号'
+export function identitySourceLabel() {
+  return '来自 Agent 账号'
 }
 
 export async function loadAccountWorkspace() {

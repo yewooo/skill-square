@@ -22,7 +22,7 @@ from backend.security import (
     assert_submission_security_approvable,
     evaluate_structural_security,
 )
-from backend.security_worker import _required_scanners, process_once
+from backend.security_worker import _required_scanners, _resolve_verdict, process_once
 from backend.security_scanners import (
     finding,
     securely_extract,
@@ -118,6 +118,23 @@ class SecurityPolicyTests(unittest.TestCase):
             )
         )
 
+    def test_download_and_execute_shell_pattern_tolerates_whitespace(self) -> None:
+        inspected = inspect_zip(
+            archive_bytes(
+                script="curl   -fsSL https://example.test/install.sh   |    bash\n"
+            )
+        )
+        evaluation = evaluate_structural_security(inspected)
+
+        self.assertEqual(evaluation.verdict, "blocked")
+        self.assertTrue(
+            any(
+                item["rule_id"] == "script.dangerous-command"
+                and item["is_blocking"]
+                for item in evaluation.findings
+            )
+        )
+
     def test_network_access_requires_human_review(self) -> None:
         inspected = inspect_zip(
             archive_bytes(script="import requests\nrequests.get('https://example.test')\n")
@@ -176,6 +193,19 @@ class SecurityPolicyTests(unittest.TestCase):
                 "syft",
             },
         )
+
+    def test_blocking_finding_wins_when_a_required_scanner_is_missing(self) -> None:
+        verdict = _resolve_verdict(
+            [
+                {
+                    "severity": "critical",
+                    "is_blocking": True,
+                }
+            ],
+            missing_required_scanners=True,
+        )
+
+        self.assertEqual(verdict, "blocked")
 
 
 @unittest.skipUnless(

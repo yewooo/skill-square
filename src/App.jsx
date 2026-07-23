@@ -34,6 +34,7 @@ import {
 } from 'lucide-react'
 import SiteHeader from './components/SiteHeader'
 import { api } from './lib/api'
+import { compactNumber, formatBytes, formatDay, policyLabel } from './lib/format'
 import AdminCollectionsPage from './pages/AdminCollectionsPage'
 import AdminPage from './pages/AdminPage'
 import CollectionsPage, { HomeCollections } from './pages/CollectionsPage'
@@ -52,15 +53,6 @@ const categoryStyle = {
   '企业服务': ['cyan', 'MessageCircleMore'],
 }
 
-function compactNumber(value = 0) {
-  return new Intl.NumberFormat('zh-CN', { notation: 'compact', maximumFractionDigits: 1 }).format(value)
-}
-
-function formatPublishedAt(value) {
-  if (!value) return '—'
-  return new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(value))
-}
-
 function catalogItemToCard(item) {
   const [accent, icon] = categoryStyle[item.category] || ['violet', 'PackageCheck']
   return {
@@ -71,7 +63,7 @@ function catalogItemToCard(item) {
     owner: item.publisher.display_name,
     repo: item.source.url || (item.source.type === 'creator' ? 'Skill Square 创建器' : '上传的 ZIP'),
     license: item.license,
-    updated: formatPublishedAt(item.latest_version.published_at),
+    updated: formatDay(item.latest_version.published_at),
     downloads: compactNumber(item.latest_version.download_count),
     version: `v${item.latest_version.version}`,
     category: item.category,
@@ -345,7 +337,7 @@ function FileTree({ files = [] }) {
       {files.map((item) => (
         <div className="depth-1" key={item.path} title={item.digest}>
           {item.file_kind === 'script' ? <Code2 size={16} /> : item.file_kind === 'reference' ? <BookOpenText size={16} /> : <File size={16} />}
-          <span>{item.path}</span><small>{formatFileSize(item.size_bytes)}</small>
+          <span>{item.path}</span><small>{formatBytes(item.size_bytes)}</small>
         </div>
       ))}
     </div>
@@ -357,12 +349,6 @@ function skillRoot(files) {
   return entrypoint.includes('/') ? `${entrypoint.split('/')[0]}/` : 'skill-package/'
 }
 
-function formatFileSize(value = 0) {
-  if (value < 1024) return `${value} B`
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`
-  return `${(value / 1024 / 1024).toFixed(1)} MB`
-}
-
 function DetailContent({ tab, skill }) {
   if (tab === '文件') return <FileTree files={skill.files} />
   if (tab === '版本') {
@@ -371,7 +357,7 @@ function DetailContent({ tab, skill }) {
         {(skill.versions || [{ version: skill.version.replace(/^v/, ''), published_at: skill.updated, runtime_policy: skill.runtimePolicy }]).map((version, index) => (
           <div key={version.artifact_version_id || version.version}>
             {index === 0 ? <PackageCheck size={19} /> : <Layers3 size={19} />}
-            <span><b>v{version.version}</b><small>{index === 0 ? '当前版本' : '历史版本'} · {formatPublishedAt(version.published_at)} · {policyLabel(version.runtime_policy)}</small></span>
+            <span><b>v{version.version}</b><small>{index === 0 ? '当前版本' : '历史版本'} · {formatDay(version.published_at)} · {policyLabel(version.runtime_policy)}</small></span>
           </div>
         ))}
       </div>
@@ -387,16 +373,6 @@ function DetailContent({ tab, skill }) {
       <div className="trust-note"><ShieldCheck size={18} /><span><b>制品可校验</b>当前版本文件、manifest 与 ZIP 均保存独立 SHA-256 摘要；下载仍不等于安全背书。</span></div>
     </div>
   )
-}
-
-function policyLabel(policy) {
-  return {
-    instruction_only_allowed: '仅指令，可直接读取',
-    resources_read_only_allowed: '参考资料与资源只读',
-    sandboxed_script_allowed: '固定入口将在 OpenSandbox 强隔离中执行',
-    script_execution_blocked: '包含脚本，当前禁止执行',
-    artifact_blocked: '制品已阻止',
-  }[policy] || '等待策略判定'
 }
 
 function DetailDrawer({ skill, onClose, notify }) {
@@ -467,14 +443,7 @@ function DetailDrawer({ skill, onClose, notify }) {
   )
 }
 
-export default function App() {
-  if (window.location.pathname.startsWith('/skills/')) return <SkillDetailPage />
-  if (window.location.pathname.startsWith('/collections')) return <CollectionsPage />
-  if (window.location.pathname.startsWith('/create')) return <CreatorPage />
-  if (window.location.pathname.startsWith('/submit')) return <SubmitPage />
-  if (window.location.pathname.startsWith('/me')) return <MePage />
-  if (window.location.pathname.startsWith('/admin/collections')) return <AdminCollectionsPage />
-  if (window.location.pathname.startsWith('/admin')) return <AdminPage />
+function CatalogPage() {
   const initialCatalogState = useState(readCatalogState)[0]
   const [catalog, setCatalog] = useState([])
   const [loading, setLoading] = useState(true)
@@ -683,4 +652,16 @@ export default function App() {
       {toast && <div className="toast"><Check size={17} />{toast}</div>}
     </div>
   )
+}
+
+export default function App() {
+  const path = window.location.pathname
+  if (path.startsWith('/skills/')) return <SkillDetailPage />
+  if (path.startsWith('/collections')) return <CollectionsPage />
+  if (path.startsWith('/create')) return <CreatorPage />
+  if (path.startsWith('/submit')) return <SubmitPage />
+  if (path.startsWith('/me')) return <MePage />
+  if (path.startsWith('/admin/collections')) return <AdminCollectionsPage />
+  if (path.startsWith('/admin')) return <AdminPage />
+  return <CatalogPage />
 }

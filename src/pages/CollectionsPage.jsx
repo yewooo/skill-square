@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react'
 import SiteHeader from '../components/SiteHeader'
+import { compactNumber } from '../lib/format'
 
 const collectionIcons = {
   blocks: Blocks,
@@ -20,13 +21,6 @@ const collectionIcons = {
   shield: ShieldCheck,
   sparkles: Sparkles,
   workflow: Workflow,
-}
-
-function compactNumber(value = 0) {
-  return new Intl.NumberFormat('zh-CN', {
-    notation: 'compact',
-    maximumFractionDigits: 1,
-  }).format(value)
 }
 
 function skillSourceHref(skill) {

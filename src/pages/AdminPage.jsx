@@ -25,17 +25,10 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
-  Users,
   X,
   XCircle,
 } from 'lucide-react'
 import { api, formatBytes, formatDate } from '../lib/api'
-
-const fallback = {
-  public_id: 'SUB-20260716-001', title: '深度研究工具包', description: '自动化网页检索、抓取与分析，生成可追溯研究报告的工具包。', category: '数据分析', license: 'MIT', version: '0.9.0', source_type: 'zip', original_filename: 'research-toolkit.zip', file_size_bytes: 1887436, skill_type: 'scripted', status: 'pending_review', submitter_name: '演示用户', submitter_email: 'demo.user@skillsquare.local', submitted_at: '2026-07-16T07:20:00Z', metadata: { name: 'deep-research-toolkit', declared_permissions: ['network', 'file_read', 'shell'] }, scan_summary: { skill_md: true, file_count: 12, script_count: 3, reference_count: 4, asset_count: 2, network_access: 'review', shell_access: true, env_vars: 1, dangerous_commands: 0, dependencies: ['Python >=3.10', 'requests', 'beautifulsoup4'] }, files: [
-    { path: 'SKILL.md', size_bytes: 4860, file_kind: 'skill' }, { path: 'scripts/search.py', size_bytes: 9120, file_kind: 'script' }, { path: 'scripts/report.py', size_bytes: 7420, file_kind: 'script' }, { path: 'scripts/validate.py', size_bytes: 3220, file_kind: 'script' }, { path: 'references/method.md', size_bytes: 8120, file_kind: 'reference' }, { path: 'references/sources.md', size_bytes: 3200, file_kind: 'reference' }, { path: 'assets/schema.json', size_bytes: 2230, file_kind: 'asset' }, { path: 'requirements.txt', size_bytes: 48, file_kind: 'dependency' },
-  ], reviews: [],
-}
 
 const fileIcon = (kind) => kind === 'script' ? <FileCode2 size={16} /> : kind === 'skill' ? <FileText size={16} /> : <File size={16} />
 
@@ -96,11 +89,11 @@ const emptyFilters = {
   repositorySyncStatus: '',
 }
 
-function AdminSidebar({ activeStatus, unread, onChange }) {
+function AdminSidebar({ activeStatus, identity, unread, onChange }) {
   return <aside className="admin-sidebar">
     <a className="admin-brand" href="/"><span className="brand-mark"><i /><i /></span><span><b>Skill Square</b><small>管理控制台</small></span></a>
-    <nav><span>提交管理</span>{adminStatuses.map(({ value, label, icon: Icon }) => <button key={value} className={activeStatus === value ? 'active' : ''} onClick={() => onChange(value)}><Icon size={18} />{label}{unread[value] > 0 ? <em title={`${unread[value]} 条新记录`} aria-label={`${unread[value]} 条新记录`}>{unread[value]}</em> : null}</button>)}<span>管理</span><a href="/admin/collections"><Layers3 size={18} />合集管理</a><button><Users size={18} />用户</button><button><History size={18} />审核记录</button></nav>
-    <div className="admin-profile"><CircleUserRound size={31} /><span><b>审核管理员</b><small>admin@skillsquare.local</small></span></div>
+    <nav><span>提交管理</span>{adminStatuses.map(({ value, label, icon: Icon }) => <button key={value} className={activeStatus === value ? 'active' : ''} onClick={() => onChange(value)}><Icon size={18} />{label}{unread[value] > 0 ? <em title={`${unread[value]} 条新记录`} aria-label={`${unread[value]} 条新记录`}>{unread[value]}</em> : null}</button>)}<span>管理</span><a href="/admin/collections"><Layers3 size={18} />合集管理</a></nav>
+    <div className="admin-profile"><CircleUserRound size={31} /><span><b>{identity?.display_name || '管理员身份校验中'}</b><small>{identity?.role === 'admin' ? '来自 Agent 管理员账号' : '请使用管理员账号登录'}</small></span></div>
   </aside>
 }
 
@@ -228,16 +221,19 @@ function ScriptRuntimeApproval({ detail, enabled, onEnabledChange, selectedIds, 
 }
 
 export default function AdminPage() {
-  const [queue, setQueue] = useState([fallback])
-  const [selected, setSelected] = useState(fallback.public_id)
-  const [detail, setDetail] = useState(fallback)
+  const [identity, setIdentity] = useState(null)
+  const [queue, setQueue] = useState([])
+  const [queueError, setQueueError] = useState('')
+  const [selected, setSelected] = useState(null)
+  const [detail, setDetail] = useState(null)
+  const [detailError, setDetailError] = useState('')
   const [securityReport, setSecurityReport] = useState(null)
   const [tab, setTab] = useState('files')
   const [status, setStatus] = useState('pending_review')
   const [unread, setUnread] = useState({})
   const [search, setSearch] = useState('')
   const [filters, setFilters] = useState(emptyFilters)
-  const [comment, setComment] = useState('文件结构完整，来源与许可证已核对；网络及 Shell 权限需在详情页明确提示。')
+  const [comment, setComment] = useState('')
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState('')
   const [scriptRuntimeEnabled, setScriptRuntimeEnabled] = useState(false)
@@ -245,7 +241,7 @@ export default function AdminPage() {
   const [environmentDigest, setEnvironmentDigest] = useState('')
   const [securityHealth, setSecurityHealth] = useState(null)
 
-  const loadNotifications = useCallback(() => api('/api/admin/submissions/notifications', {}, 'admin')
+  const loadNotifications = useCallback(() => api('/api/admin/submissions/notifications')
     .then((payload) => setUnread(payload.unread || {}))
     .catch(() => {}), [])
 
@@ -255,25 +251,36 @@ export default function AdminPage() {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ items: rows.map((item) => ({ public_id: item.public_id, updated_at: item.updated_at })) }),
-    }, 'admin')
+    })
     await loadNotifications()
   }, [loadNotifications])
 
   const loadQueue = useCallback(async (queueStatus = status) => {
     try {
+      setQueueError('')
       const query = new URLSearchParams({ status: queueStatus })
       if (search.trim()) query.set('q', search.trim())
       if (filters.sourceType) query.set('source_type', filters.sourceType)
       if (filters.skillType) query.set('skill_type', filters.skillType)
       if (filters.repositorySyncStatus) query.set('repository_sync_status', filters.repositorySyncStatus)
-      const rows = await api(`/api/admin/submissions?${query}`, {}, 'admin')
+      const rows = await api(`/api/admin/submissions?${query}`)
       setQueue(rows)
       setSelected((current) => rows.length ? (rows.some((item) => item.public_id === current) ? current : rows[0].public_id) : null)
       if (!rows.length) setDetail(null)
-      await markRowsRead(queueStatus, rows)
-    } catch { /* Keep the local preview available when the API is stopped. */ }
+      markRowsRead(queueStatus, rows).catch(() => {})
+    } catch (error) {
+      setQueue([])
+      setSelected(null)
+      setDetail(null)
+      setQueueError(error.message)
+    }
   }, [filters.repositorySyncStatus, filters.skillType, filters.sourceType, markRowsRead, search, status])
 
+  useEffect(() => {
+    api('/api/v1/me')
+      .then(setIdentity)
+      .catch(() => setIdentity(null))
+  }, [])
   useEffect(() => {
     const timer = window.setTimeout(loadQueue, 220)
     return () => window.clearTimeout(timer)
@@ -284,7 +291,7 @@ export default function AdminPage() {
     return () => window.clearInterval(timer)
   }, [loadNotifications])
   useEffect(() => {
-    const loadHealth = () => api('/api/admin/security/health', {}, 'admin')
+    const loadHealth = () => api('/api/admin/security/health')
       .then(setSecurityHealth)
       .catch(() => setSecurityHealth(null))
     loadHealth()
@@ -292,24 +299,31 @@ export default function AdminPage() {
     return () => window.clearInterval(timer)
   }, [])
   useEffect(() => {
-    if (!selected) return
+    if (!selected) {
+      setDetail(null)
+      setDetailError('')
+      setSecurityReport(null)
+      return
+    }
+    setDetailError('')
     Promise.all([
-      api(`/api/admin/submissions/${selected}`, {}, 'admin'),
-      api(`/api/admin/submissions/${selected}/security-report`, {}, 'admin'),
+      api(`/api/admin/submissions/${selected}`),
+      api(`/api/admin/submissions/${selected}/security-report`),
     ]).then(([nextDetail, nextReport]) => {
       setDetail(nextDetail)
       setSecurityReport(nextReport)
-    }).catch(() => {
+    }).catch((error) => {
+      setDetail(null)
       setSecurityReport(null)
-      if (selected === fallback.public_id) setDetail(fallback)
+      setDetailError(error.message)
     })
   }, [selected])
   useEffect(() => {
     if (!selected || !['queued', 'running'].includes(detail?.security_status)) return undefined
     const timer = window.setInterval(() => {
       Promise.all([
-        api(`/api/admin/submissions/${selected}`, {}, 'admin'),
-        api(`/api/admin/submissions/${selected}/security-report`, {}, 'admin'),
+        api(`/api/admin/submissions/${selected}`),
+        api(`/api/admin/submissions/${selected}/security-report`),
       ]).then(([nextDetail, nextReport]) => {
         setDetail(nextDetail)
         setSecurityReport(nextReport)
@@ -338,14 +352,14 @@ export default function AdminPage() {
   const syncRepository = async () => {
     setBusy(true)
     try {
-      const synced = await api(`/api/admin/submissions/${detail.public_id}/sync-repository`, { method: 'POST' }, 'admin')
+      const synced = await api(`/api/admin/submissions/${detail.public_id}/sync-repository`, { method: 'POST' })
       setDetail(synced)
-      api(`/api/admin/submissions/${detail.public_id}/security-report`, {}, 'admin').then(setSecurityReport).catch(() => {})
+      api(`/api/admin/submissions/${detail.public_id}/security-report`).then(setSecurityReport).catch(() => {})
       setNotice(`仓库已固定到 ${synced.source_commit_sha?.slice(0, 12)}`)
       await refreshAll()
     } catch (error) {
       setNotice(`error:${error.message}`)
-      api(`/api/admin/submissions/${detail.public_id}`, {}, 'admin').then(setDetail).catch(() => {})
+      api(`/api/admin/submissions/${detail.public_id}`).then(setDetail).catch(() => {})
     } finally {
       setBusy(false)
       window.setTimeout(() => setNotice(''), 4500)
@@ -355,9 +369,9 @@ export default function AdminPage() {
   const rescanSecurity = async () => {
     setBusy(true)
     try {
-      const report = await api(`/api/admin/submissions/${detail.public_id}/security-rescan`, { method: 'POST' }, 'admin')
+      const report = await api(`/api/admin/submissions/${detail.public_id}/security-rescan`, { method: 'POST' })
       setSecurityReport(report)
-      const refreshed = await api(`/api/admin/submissions/${detail.public_id}`, {}, 'admin')
+      const refreshed = await api(`/api/admin/submissions/${detail.public_id}`)
       setDetail(refreshed)
       setNotice('已进入安全扫描队列')
     } catch (error) {
@@ -371,9 +385,9 @@ export default function AdminPage() {
   const requestDynamicAnalysis = async () => {
     setBusy(true)
     try {
-      const result = await api(`/api/admin/submissions/${detail.public_id}/dynamic-analysis`, { method: 'POST' }, 'admin')
+      const result = await api(`/api/admin/submissions/${detail.public_id}/dynamic-analysis`, { method: 'POST' })
       setNotice(result.status === 'requested' ? '已进入 OpenSandbox 动态分析队列' : `动态分析状态：${result.status}`)
-      const report = await api(`/api/admin/submissions/${detail.public_id}/security-report`, {}, 'admin')
+      const report = await api(`/api/admin/submissions/${detail.public_id}/security-report`)
       setSecurityReport(report)
     } catch (error) {
       setNotice(`error:${error.message}`)
@@ -397,7 +411,7 @@ export default function AdminPage() {
     try {
       const reviewPayload = { decision, comment }
       if (decision === 'approve' && scriptRuntimeEnabled) reviewPayload.script_runtime_approval = { approved_entrypoint_ids: approvedEntrypointIds, environment_digest: environmentDigest }
-      const updated = await api(`/api/admin/submissions/${detail.public_id}/review`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(reviewPayload) }, 'admin')
+      const updated = await api(`/api/admin/submissions/${detail.public_id}/review`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(reviewPayload) })
       await markRowsRead(updated.status, [updated])
       setNotice(decision === 'approve' ? '已批准并发布' : decision === 'reject' ? '已拒绝该提交' : '已退回修改')
       await refreshAll()
@@ -412,7 +426,7 @@ export default function AdminPage() {
       const updated = await api(`/api/admin/submissions/${detail.public_id}/${action}`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ comment }),
-      }, 'admin')
+      })
       await markRowsRead(updated.status, [updated])
       setNotice(action === 'unpublish' ? 'Skill 已下架' : 'Skill 已恢复发布')
       await refreshAll()
@@ -426,13 +440,13 @@ export default function AdminPage() {
   const findingCount = securityReport?.findings?.length || 0
 
   return <div className="admin-shell">
-    <AdminSidebar activeStatus={status} unread={unread} onChange={changeStatus} />
+    <AdminSidebar activeStatus={status} identity={identity} unread={unread} onChange={changeStatus} />
     <main className="admin-main">
       <header className="admin-topbar"><div><h1>人工审核</h1><p>检查来源、文件、权限与许可证后再决定是否公开。</p></div><div className="admin-topbar-actions">{securityHealth ? <span className={`scanner-health ${securityHealth.status}`} title={securityHealth.unavailable_required_scanners?.length ? `不可用：${securityHealth.unavailable_required_scanners.join('、')}` : `策略 ${securityHealth.policy_version}`}><ShieldCheck size={15} />扫描服务{securityHealth.status === 'ready' ? '正常' : '降级'}</span> : null}<label><Search size={17} /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索提交编号或名称" /></label></div></header>
       <div className="admin-workspace">
-        <section className="review-queue"><header><div><h2>{activeLabel}</h2><span>{queue.length}</span></div><button><Archive size={16} />按更新时间</button></header><QueueFilters filters={filters} onChange={changeFilter} onReset={() => setFilters(emptyFilters)} /><div className="queue-scroll">{queue.length ? queue.map((item) => <QueueCard key={item.public_id} item={item} selected={selected === item.public_id} onClick={() => setSelected(item.public_id)} />) : <div className="queue-empty"><CheckCircle2 size={26} /><b>当前列表为空</b><small>切换状态或清除搜索、筛选条件后再试。</small></div>}</div></section>
+        <section className="review-queue"><header><div><h2>{activeLabel}</h2><span>{queue.length}</span></div><span className="queue-sort-label">最新更新优先</span></header><QueueFilters filters={filters} onChange={changeFilter} onReset={() => setFilters(emptyFilters)} /><div className="queue-scroll">{queueError ? <div className="queue-empty error"><AlertTriangle size={26} /><b>审核队列加载失败</b><small>{queueError}</small><button type="button" onClick={() => loadQueue()}>重新加载</button></div> : queue.length ? queue.map((item) => <QueueCard key={item.public_id} item={item} selected={selected === item.public_id} onClick={() => setSelected(item.public_id)} />) : <div className="queue-empty"><CheckCircle2 size={26} /><b>当前列表为空</b><small>切换状态或清除搜索、筛选条件后再试。</small></div>}</div></section>
         <section className="review-inspector">
-          {!detail ? <div className="admin-empty-detail"><CheckCircle2 size={32} /><h2>没有可查看的提交</h2><p>从左侧切换状态，或等待新的用户提交。</p></div> : <>
+          {!detail ? <div className={`admin-empty-detail${detailError ? ' error' : ''}`}>{detailError ? <AlertTriangle size={32} /> : <CheckCircle2 size={32} />}<h2>{detailError ? '提交详情加载失败' : '没有可查看的提交'}</h2><p>{detailError || '从左侧切换状态，或等待新的用户提交。'}</p></div> : <>
             <header className="inspector-header"><div className="inspector-title"><span><FileArchive size={24} /></span><div><p>{detail.public_id}</p><h2>{detail.title}</h2></div></div><em className={`status-pill ${statusTone}`}>{statusLabel}</em></header>
             <div className="inspector-summary"><p>{detail.description}</p><dl><div><dt>提交人</dt><dd>{detail.submitter_name}<small>{detail.submitter_email}</small></dd></div><div><dt>版本 / 许可</dt><dd>v{detail.version}<small>{detail.license}</small></dd></div><div><dt>来源</dt><dd>{detail.source_type === 'zip' ? detail.original_filename : '公开仓库'}<small>{detail.source_type === 'zip' ? formatBytes(detail.file_size_bytes) : detail.source_subpath || detail.source_url}</small></dd></div><div><dt>类型</dt><dd>{detail.skill_type}<small>{detail.category}</small></dd></div></dl></div>
             <RepositorySyncBanner detail={detail} />

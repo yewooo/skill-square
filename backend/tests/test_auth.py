@@ -3,22 +3,28 @@ from __future__ import annotations
 import os
 import time
 import unittest
+from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
 import httpx
 import jwt
+from fastapi import HTTPException
+from starlette.requests import Request
 from cryptography.hazmat.primitives.asymmetric import rsa
 from jwt.algorithms import RSAAlgorithm
 
 from backend.auth import (
     Identity,
     OidcClientSettings,
+    _load_session_identity,
     _relative_return_to,
     _square_role_from_claims,
     _verified_id_token,
     current_user,
+    get_identity,
     start_agent_login,
 )
+from backend.main import _assert_runtime_auth_configuration
 
 
 class OidcClientTests(unittest.TestCase):
@@ -132,6 +138,72 @@ class OidcClientTests(unittest.TestCase):
     def test_unknown_agent_role_is_rejected(self) -> None:
         with self.assertRaises(Exception):
             _square_role_from_claims({"agent_role": "owner"})
+
+    def test_demo_headers_cannot_create_an_identity(self) -> None:
+        request = Request(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/api/v1/me",
+                "headers": [
+                    (b"x-demo-user", b"forged-user"),
+                    (b"x-demo-role", b"admin"),
+                ],
+            }
+        )
+        with patch("backend.auth._load_session_identity", return_value=None), patch.dict(
+            os.environ,
+            {"SKILL_SQUARE_DEMO_AUTH": "1"},
+            clear=False,
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                get_identity(request)
+        self.assertEqual(raised.exception.status_code, 401)
+
+    def test_removed_demo_auth_setting_fails_startup_validation(self) -> None:
+        with patch.dict(
+            os.environ,
+            {"SKILL_SQUARE_DEMO_AUTH": "1"},
+            clear=False,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "has been removed"):
+                _assert_runtime_auth_configuration()
+
+    def test_recent_session_does_not_write_last_seen_on_every_request(self) -> None:
+        now = datetime.now(UTC)
+        row = {
+            "id": 42,
+            "public_id": "sq_usr_0123456789abcdef0123",
+            "external_user_id": "usr_external",
+            "issuer": self.settings.issuer,
+            "subject": "usr_subject",
+            "email": None,
+            "display_name": "OIDC User",
+            "avatar_url": None,
+            "role": "user",
+            "session_id": 7,
+            "last_seen_at": now,
+        }
+        database = MagicMock()
+        database.execute.return_value.fetchone.return_value = row
+        context = MagicMock()
+        context.__enter__.return_value = database
+        context.__exit__.return_value = False
+        request = Request(
+            {
+                "type": "http",
+                "method": "GET",
+                "path": "/api/v1/me",
+                "headers": [(b"cookie", b"skill_square_session=session-token")],
+            }
+        )
+
+        with patch("backend.auth.connection", return_value=context):
+            identity = _load_session_identity(request)
+
+        self.assertEqual(identity.id, 42)
+        self.assertEqual(database.execute.call_count, 1)
+        database.commit.assert_not_called()
 
 
 if __name__ == "__main__":

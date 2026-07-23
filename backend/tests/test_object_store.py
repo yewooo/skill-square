@@ -69,6 +69,30 @@ class ObjectReferenceTests(unittest.TestCase):
             with self.assertRaises(ObjectStorageError):
                 ObjectStoreSettings.from_env()
 
+    def test_production_worker_requires_distinct_minio_credentials(self) -> None:
+        environment = {
+            "SKILL_SQUARE_ENV": "production",
+            "SKILL_SQUARE_OBJECT_STORAGE_BACKEND": "minio",
+            "SKILL_SQUARE_OBJECT_STORAGE_ENDPOINT": "https://minio.example.test",
+            "SKILL_SQUARE_MINIO_ACCESS_KEY": "square-api",
+            "SKILL_SQUARE_MINIO_SECRET_KEY": "square-api-secret",
+            "SKILL_SQUARE_WORKER_MINIO_ACCESS_KEY": "square-worker",
+            "SKILL_SQUARE_WORKER_MINIO_SECRET_KEY": "square-worker-secret",
+        }
+        with patch.dict(os.environ, environment, clear=True):
+            settings = ObjectStoreSettings.from_env(
+                credential_profile="security_worker"
+            )
+        self.assertEqual(settings.access_key, "square-worker")
+
+        environment["SKILL_SQUARE_WORKER_MINIO_ACCESS_KEY"] = "square-api"
+        environment["SKILL_SQUARE_WORKER_MINIO_SECRET_KEY"] = "square-api-secret"
+        with patch.dict(os.environ, environment, clear=True):
+            with self.assertRaisesRegex(ObjectStorageError, "不得复用"):
+                ObjectStoreSettings.from_env(
+                    credential_profile="security_worker"
+                )
+
 
 class LocalObjectStoreTests(unittest.TestCase):
     def test_submission_round_trip_and_delete(self) -> None:

@@ -34,6 +34,13 @@ SCRIPT_RUNTIME_SUFFIXES = {
     "node-22": {".js", ".mjs", ".cjs"},
 }
 SCRIPT_APPROVAL_REVISION = "script_review_v1"
+DANGEROUS_COMMAND_PATTERNS = (
+    re.compile(r"\brm\s+(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*)\b", re.IGNORECASE),
+    re.compile(
+        r"\b(?:curl|wget)\b[^\n|]{0,500}\|\s*(?:/usr/bin/env\s+)?(?:ba|da|z|k)?sh\b",
+        re.IGNORECASE,
+    ),
+)
 
 
 def _archive_error(message: str, status_code: int = 400) -> HTTPException:
@@ -355,7 +362,10 @@ def inspect_zip(content: bytes) -> dict[str, Any]:
     network_access = any(token in combined_scripts for token in ("requests.", "httpx.", "urllib", "fetch(", "axios"))
     shell_access = any(token in combined_scripts for token in ("subprocess", "os.system", "shell=true", "child_process"))
     env_access = any(token in combined_scripts for token in ("os.environ", "getenv(", "process.env"))
-    dangerous_commands = sum(combined_scripts.count(token) for token in ("rm -rf", "curl | sh", "wget | sh"))
+    dangerous_commands = sum(
+        len(pattern.findall(combined_scripts))
+        for pattern in DANGEROUS_COMMAND_PATTERNS
+    )
     counts = {kind: sum(1 for item in files if item["file_kind"] == kind) for kind in ("script", "reference", "asset")}
     if counts["script"]:
         skill_type = "scripted"

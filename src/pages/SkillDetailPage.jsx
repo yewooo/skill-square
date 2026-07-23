@@ -22,6 +22,7 @@ import {
 } from 'lucide-react'
 import SiteHeader from '../components/SiteHeader'
 import { api } from '../lib/api'
+import { formatBytes, formatDay, policyLabel } from '../lib/format'
 
 const categoryIcons = {
   '内容创作': FileText,
@@ -40,32 +41,11 @@ const detailTabs = [
 
 const previewExtensions = new Set(['md', 'markdown', 'txt', 'json', 'yaml', 'yml', 'toml', 'py', 'js', 'jsx', 'ts', 'tsx', 'sh', 'bash', 'csv', 'xml'])
 
-function formatFileSize(value = 0) {
-  if (value < 1024) return `${value} B`
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`
-  return `${(value / 1024 / 1024).toFixed(1)} MB`
-}
-
-function formatDate(value) {
-  if (!value) return '—'
-  return new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(value))
-}
-
 function sourceHref(skill) {
   const { url, commit_sha: commit, subpath } = skill.source || {}
   if (!url) return ''
   if (!commit || !subpath || !url.startsWith('https://github.com/')) return url
   return `${url.replace(/\.git\/?$/, '').replace(/\/$/, '')}/tree/${commit}/${subpath}`
-}
-
-function policyLabel(policy) {
-  return {
-    instruction_only_allowed: '仅指令，可直接读取',
-    resources_read_only_allowed: '参考资料与资源只读',
-    sandboxed_script_allowed: '固定入口通过审核，仅允许 OpenSandbox 强隔离执行',
-    script_execution_blocked: '包含脚本，当前禁止执行',
-    artifact_blocked: '制品已阻止',
-  }[policy] || '等待策略判定'
 }
 
 function stripFrontmatter(content = '') {
@@ -243,9 +223,9 @@ export default function SkillDetailPage() {
               <div className="standalone-skill-main">
                 {tab === 'introduction' && <section className="standalone-panel"><div className="standalone-panel-heading"><div><h2>完整 Skill 说明</h2><p>正文来自当前不可变制品中的 {skill.normalized_manifest?.entrypoint || 'SKILL.md'}。</p></div><ScrollText size={22} /></div><MarkdownDocument content={skill.skill_md_content || ''} /></section>}
 
-                {tab === 'files' && <section className="standalone-panel standalone-files-panel"><div className="standalone-panel-heading"><div><h2>制品文件</h2><p>{skill.latest_version.file_count} 个文件 · {formatFileSize(skill.latest_version.artifact_size_bytes)}</p></div><PackageCheck size={22} /></div><div className="standalone-file-browser"><div className="standalone-file-list">{skill.files.map((item) => <button key={item.path} className={preview?.path === item.path ? 'active' : ''} onClick={() => openFile(item)}><File size={16} /><span><b>{item.path}</b><small>{item.file_kind} · {formatFileSize(item.size_bytes)}</small></span>{item.is_executable ? <em>执行内容</em> : isPreviewable(item) ? <small className="preview-tag">预览</small> : null}</button>)}</div><div className="standalone-file-preview"><header><span><FileText size={15} />{preview?.path || '选择文件'}</span>{previewing && <small>正在读取…</small>}</header>{preview?.unsupported ? <div className="standalone-preview-empty"><File size={25} /><b>该文件不支持在线预览</b><span>请下载 ZIP 后在本地安全查看。</span></div> : preview?.error ? <div className="standalone-preview-empty error"><X size={25} /><b>文件读取失败</b><span>{preview.error}</span></div> : preview?.media_type?.includes('markdown') || preview?.path?.toLowerCase().endsWith('.md') ? <MarkdownDocument content={preview?.content || ''} /> : <pre>{preview?.content || '从左侧选择一个可预览的文本文件。'}</pre>}</div></div></section>}
+                {tab === 'files' && <section className="standalone-panel standalone-files-panel"><div className="standalone-panel-heading"><div><h2>制品文件</h2><p>{skill.latest_version.file_count} 个文件 · {formatBytes(skill.latest_version.artifact_size_bytes)}</p></div><PackageCheck size={22} /></div><div className="standalone-file-browser"><div className="standalone-file-list">{skill.files.map((item) => <button key={item.path} className={preview?.path === item.path ? 'active' : ''} onClick={() => openFile(item)}><File size={16} /><span><b>{item.path}</b><small>{item.file_kind} · {formatBytes(item.size_bytes)}</small></span>{item.is_executable ? <em>执行内容</em> : isPreviewable(item) ? <small className="preview-tag">预览</small> : null}</button>)}</div><div className="standalone-file-preview"><header><span><FileText size={15} />{preview?.path || '选择文件'}</span>{previewing && <small>正在读取…</small>}</header>{preview?.unsupported ? <div className="standalone-preview-empty"><File size={25} /><b>该文件不支持在线预览</b><span>请下载 ZIP 后在本地安全查看。</span></div> : preview?.error ? <div className="standalone-preview-empty error"><X size={25} /><b>文件读取失败</b><span>{preview.error}</span></div> : preview?.media_type?.includes('markdown') || preview?.path?.toLowerCase().endsWith('.md') ? <MarkdownDocument content={preview?.content || ''} /> : <pre>{preview?.content || '从左侧选择一个可预览的文本文件。'}</pre>}</div></div></section>}
 
-                {tab === 'versions' && <section className="standalone-panel"><div className="standalone-panel-heading"><div><h2>版本记录</h2><p>每个版本均固定摘要，不会覆盖原始制品。</p></div><Clock3 size={22} /></div><div className="standalone-version-list">{skill.versions.map((version, index) => <article key={version.artifact_version_id}><span className={version.revocation_status === 'active' ? 'active' : 'revoked'}>{index === 0 ? '当前版本' : version.revocation_status}</span><div><h3>v{version.version}</h3><p>{formatDate(version.published_at)} · {formatFileSize(version.artifact_size_bytes)} · {version.download_count} 次下载</p><code>{version.published_artifact_digest}</code></div><a href={`/api/v1/skill-artifact-versions/${version.artifact_version_id}/download`} aria-label={`下载 ${version.version}`}><Download size={17} /></a></article>)}</div></section>}
+                {tab === 'versions' && <section className="standalone-panel"><div className="standalone-panel-heading"><div><h2>版本记录</h2><p>每个版本均固定摘要，不会覆盖原始制品。</p></div><Clock3 size={22} /></div><div className="standalone-version-list">{skill.versions.map((version, index) => <article key={version.artifact_version_id}><span className={version.revocation_status === 'active' ? 'active' : 'revoked'}>{index === 0 ? '当前版本' : version.revocation_status}</span><div><h3>v{version.version}</h3><p>{formatDay(version.published_at)} · {formatBytes(version.artifact_size_bytes)} · {version.download_count} 次下载</p><code>{version.published_artifact_digest}</code></div><a href={`/api/v1/skill-artifact-versions/${version.artifact_version_id}/download`} aria-label={`下载 ${version.version}`}><Download size={17} /></a></article>)}</div></section>}
 
                 {tab === 'requirements' && <RequirementsPanel skill={skill} installable={installable} />}
               </div>

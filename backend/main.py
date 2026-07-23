@@ -1,6 +1,7 @@
 import json
 import hashlib
 import base64
+import logging
 import mimetypes
 import os
 import re
@@ -51,8 +52,10 @@ from backend.storage_lifecycle import (
     mark_object_deleted,
     mark_object_delete_failed,
     mark_object_deleting,
+    mark_unbound_object_orphaned,
     register_verified_object,
 )
+from backend.submission_workflow import WorkflowStateError, require_transition
 from backend.auth import Identity, get_identity, router as auth_router
 from backend.integration import (
     IntegrationProblem,
@@ -62,13 +65,20 @@ from backend.integration import (
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
+LOGGER = logging.getLogger("skill-square-api")
 MAX_CREATOR_FILE_BYTES = 5 * 1024 * 1024
 MAX_CREATOR_PROJECT_BYTES = 20 * 1024 * 1024
 MAX_CREATOR_FILES = 100
 
 
+def _assert_runtime_auth_configuration() -> None:
+    if os.getenv("SKILL_SQUARE_DEMO_AUTH", "0").strip() not in {"", "0"}:
+        raise RuntimeError("Demo authentication has been removed; delete SKILL_SQUARE_DEMO_AUTH.")
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    _assert_runtime_auth_configuration()
     _object_store().ensure_ready()
     open_pool()
     yield
@@ -77,7 +87,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="Skill Square API",
-    version="0.17.0",
+    version="0.18.0",
     description="Open-source Agent Skill discovery, creation, submission, review and download API.",
     lifespan=lifespan,
 )
@@ -255,16 +265,6 @@ ADMIN_QUEUE_STATUSES = (
 )
 
 
-DEMO_SKILLS = [
-    {"id": "deep-web-research", "title": "深度网页研究", "description": "多源网页检索、抓取与分析，生成可追溯的研究报告。", "owner": "open-research", "repo": "open-research/agent-skills", "license": "MIT", "updated": "2026-07-15", "downloads": "12.4k", "version": "v1.4.2", "category": "效率工具", "accent": "violet", "icon": "Globe2"},
-    {"id": "excel-analysis", "title": "Excel 数据分析", "description": "通过自然语言进行数据处理、建模与可视化分析。", "owner": "data-mind-lab", "repo": "data-mind-lab/sheet-skills", "license": "Apache-2.0", "updated": "2026-07-14", "downloads": "8.7k", "version": "v2.1.0", "category": "数据分析", "accent": "green", "icon": "BarChart3"},
-    {"id": "longform-writer", "title": "长文写作助手", "description": "从大纲生成内容润色，提升长文写作效率与质量。", "owner": "write-verse", "repo": "write-verse/writing-skills", "license": "MIT", "updated": "2026-07-13", "downloads": "6.3k", "version": "v1.8.4", "category": "内容创作", "accent": "blue", "icon": "PenLine"},
-    {"id": "github-pr-review", "title": "GitHub PR 审查", "description": "自动化代码审查与建议，提升 PR 质量与团队效率。", "owner": "dev-review-bot", "repo": "dev-review-bot/pr-review-skill", "license": "Apache-2.0", "updated": "2026-07-12", "downloads": "9.1k", "version": "v3.0.1", "category": "开发工具", "accent": "orange", "icon": "GitBranch"},
-    {"id": "pdf-extractor", "title": "PDF 智能提取", "description": "提取并结构化 PDF 内容，支持表格与版式识别。", "owner": "pdf-gear", "repo": "pdf-gear/document-skills", "license": "MIT", "updated": "2026-07-11", "downloads": "7.2k", "version": "v1.6.0", "category": "效率工具", "accent": "red", "icon": "FileText"},
-    {"id": "customer-insight", "title": "客户反馈洞察", "description": "聚合多渠道反馈，识别问题趋势与改进机会。", "owner": "insight-team", "repo": "insight-team/voice-of-customer", "license": "Apache-2.0", "updated": "2026-07-10", "downloads": "5.6k", "version": "v1.2.3", "category": "企业服务", "accent": "cyan", "icon": "MessageCircleMore"},
-]
-
-
 def _public_id() -> str:
     return f"SUB-{datetime.now(UTC):%Y%m%d}-{secrets.token_hex(3).upper()}"
 
@@ -323,8 +323,28 @@ def _delete_storage_object(reference: StoredObject | str) -> None:
     mark_object_deleted(storage_object_id)
 
 
+def _record_failed_publication(
+    tracker: dict[str, StoredObject],
+    error: Exception,
+) -> None:
+    location = tracker.get("object")
+    if location is None:
+        return
+    try:
+        mark_unbound_object_orphaned(location, str(error))
+    except Exception:
+        LOGGER.exception("failed to record an unbound published artifact for reconciliation")
+
+
 def _storage_columns(location: StoredObject) -> tuple[str, str, str, str, str]:
     return location.database_values()
+
+
+def _require_submission_transition(action: str, current_status: str):
+    try:
+        return require_transition(action, current_status)
+    except WorkflowStateError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 def _submission_object(row: dict) -> StoredObject:
@@ -388,6 +408,7 @@ def _publish_submission_artifact(
     submission: dict,
     *,
     script_runtime_approval: dict | None = None,
+    publication_tracker: dict[str, StoredObject] | None = None,
 ) -> dict:
     if submission["source_type"] == "repository" and (
         submission.get("repository_sync_status") != "synced" or not submission.get("source_commit_sha")
@@ -451,6 +472,8 @@ def _publish_submission_artifact(
     try:
         published_object = _object_store().put_artifact(content, sha256=source_digest)
         register_verified_object(published_object, object_kind="published_artifact")
+        if publication_tracker is not None:
+            publication_tracker["object"] = published_object
     except ObjectStorageError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     try:
@@ -2352,25 +2375,29 @@ def preview_public_artifact_file(artifact_version_id: str, file_path: str) -> di
 @app.get("/api/v1/skill-artifact-versions/{artifact_version_id}/download")
 def download_public_artifact(artifact_version_id: str) -> StreamingResponse:
     with connection() as conn:
-        with conn.transaction():
-            row = conn.execute(
-                """
-                select v.*, s.slug
-                from skill_square.skill_artifact_versions v join skill_square.skills s on s.id = v.skill_id
-                where v.public_id = %s and v.distribution_status = 'published' and v.revocation_status = 'active'
-                for update of v
-                """,
-                (artifact_version_id,),
-            ).fetchone()
-            if not row:
-                raise HTTPException(status_code=404, detail="Skill 版本不存在或不可下载")
-            content = _read_storage_bytes(
-                _published_object(dict(row)),
-            )
-            conn.execute(
-                "update skill_square.skill_artifact_versions set download_count = download_count + 1 where id = %s",
-                (row["id"],),
-            )
+        row = conn.execute(
+            """
+            select v.*, s.slug
+            from skill_square.skill_artifact_versions v join skill_square.skills s on s.id = v.skill_id
+            where v.public_id = %s and v.distribution_status = 'published' and v.revocation_status = 'active'
+            """,
+            (artifact_version_id,),
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Skill 版本不存在或不可下载")
+    content = _read_storage_bytes(
+        _published_object(dict(row)),
+    )
+    with connection() as conn:
+        conn.execute(
+            """
+            update skill_square.skill_artifact_versions
+            set download_count = download_count + 1
+            where id = %s and distribution_status = 'published' and revocation_status = 'active'
+            """,
+            (row["id"],),
+        )
+        conn.commit()
     digest_bytes = bytes.fromhex(row["published_artifact_sha256"])
     return StreamingResponse(
         BytesIO(content),
@@ -2958,8 +2985,7 @@ def resubmit_submission(
             ).fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="提交不存在")
-            if row["status"] not in {"draft", "changes_requested"}:
-                raise HTTPException(status_code=409, detail="当前状态不能重新提交")
+            _require_submission_transition("resubmit", row["status"])
             updated = conn.execute(
                 """
                 update skill_square.submissions
@@ -3005,8 +3031,7 @@ def withdraw_submission(
             ).fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="提交不存在")
-            if row["status"] != "pending_review":
-                raise HTTPException(status_code=409, detail="只有待审核提交可以撤回")
+            _require_submission_transition("withdraw", row["status"])
             if row["source_type"] == "repository" and row.get("repository_sync_status") == "syncing":
                 raise HTTPException(status_code=409, detail="仓库正在同步，请等待完成后再撤回")
             updated = conn.execute(
@@ -3564,14 +3589,14 @@ def review_submission(public_id: str, payload: ReviewRequest, admin: Annotated[I
     if not comment:
         raise HTTPException(status_code=422, detail="请填写审核意见")
     target_status = {"approve": "approved", "reject": "rejected", "request_changes": "changes_requested"}[payload.decision]
+    publication_tracker: dict[str, StoredObject] = {}
     try:
         with connection() as conn:
             with conn.transaction():
                 row = conn.execute("select * from skill_square.submissions where public_id = %s for update", (public_id,)).fetchone()
                 if not row:
                     raise HTTPException(status_code=404, detail="提交不存在")
-                if row["status"] != "pending_review":
-                    raise HTTPException(status_code=409, detail="该提交已被其他审核员处理")
+                _require_submission_transition(payload.decision, row["status"])
                 script_approval = (
                     payload.script_runtime_approval.model_dump()
                     if payload.script_runtime_approval is not None
@@ -3589,6 +3614,7 @@ def review_submission(public_id: str, payload: ReviewRequest, admin: Annotated[I
                         conn,
                         row,
                         script_runtime_approval=script_approval,
+                        publication_tracker=publication_tracker,
                     )
                     if payload.decision == "approve"
                     else None
@@ -3629,7 +3655,11 @@ def review_submission(public_id: str, payload: ReviewRequest, admin: Annotated[I
                     ),
                 )
     except UniqueViolation as exc:
+        _record_failed_publication(publication_tracker, exc)
         raise HTTPException(status_code=409, detail="该 Skill 版本已发布，版本号必须保持唯一") from exc
+    except Exception as exc:
+        _record_failed_publication(publication_tracker, exc)
+        raise
     return _submission_payload(updated)
 
 
@@ -3650,8 +3680,7 @@ def unpublish_submission(
             ).fetchone()
             if not row:
                 raise HTTPException(status_code=404, detail="提交不存在")
-            if row["status"] != "approved":
-                raise HTTPException(status_code=409, detail="只有已发布 Skill 可以下架")
+            _require_submission_transition("unpublish", row["status"])
             updated = conn.execute(
                 """
                 update skill_square.submissions
@@ -3687,8 +3716,7 @@ def restore_submission(
                 ).fetchone()
                 if not row:
                     raise HTTPException(status_code=404, detail="提交不存在")
-                if row["status"] != "unpublished":
-                    raise HTTPException(status_code=409, detail="只有已下架 Skill 可以恢复")
+                _require_submission_transition("restore", row["status"])
                 try:
                     assert_submission_security_approvable(dict(row))
                 except SecurityPolicyError as exc:

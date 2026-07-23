@@ -8,9 +8,8 @@ set issuer = coalesce(issuer, 'urn:skill-square:' || identity_source),
     subject = coalesce(subject, external_user_id)
 where issuer is null or subject is null;
 
--- 旧版 001 迁移包含不认识 OIDC 列的幂等 Demo seed。保留安全的 legacy
--- 默认值，确保升级后的数据库仍能从 001 开始重复执行；运行时代码会为
--- demo 与 oidc 身份显式写入真实 issuer/subject。
+-- 为升级前创建的历史身份补齐稳定字段。运行时代码会为新的 OIDC 身份
+-- 显式写入真实 issuer/subject；legacy 默认值仅用于兼容旧行。
 alter table skill_square.app_users
   alter column issuer set default 'urn:skill-square:legacy',
   alter column subject set default (

@@ -78,6 +78,34 @@ def bind_ready_object(
     )
 
 
+def mark_unbound_object_orphaned(location: StoredObject, error: str) -> bool:
+    """Keep failed publication uploads visible to reconciliation without touching bound artifacts."""
+    message = error.strip()[:1000] or "发布事务失败，对象未绑定"
+    with connection() as conn:
+        with conn.transaction():
+            row = conn.execute(
+                """
+                update skill_square.storage_objects o
+                set state = 'orphaned', last_error = %s, updated_at = now()
+                where o.provider = %s and o.bucket = %s
+                  and o.object_key = %s and o.version_id = %s
+                  and not exists (
+                    select 1 from skill_square.storage_object_bindings b
+                    where b.storage_object_id = o.id
+                  )
+                returning o.id
+                """,
+                (
+                    message,
+                    location.provider,
+                    location.bucket,
+                    location.object_key,
+                    location.version_id,
+                ),
+            ).fetchone()
+    return row is not None
+
+
 def mark_object_deleting(location: StoredObject) -> int | None:
     with connection() as conn:
         with conn.transaction():
@@ -161,5 +189,6 @@ __all__ = [
     "mark_object_deleted",
     "mark_object_delete_failed",
     "mark_object_deleting",
+    "mark_unbound_object_orphaned",
     "register_verified_object",
 ]

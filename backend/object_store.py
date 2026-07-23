@@ -61,7 +61,13 @@ class ObjectStoreSettings:
     environment: str = "development"
 
     @classmethod
-    def from_env(cls) -> ObjectStoreSettings:
+    def from_env(
+        cls,
+        *,
+        credential_profile: str = "application",
+    ) -> ObjectStoreSettings:
+        if credential_profile not in {"application", "security_worker"}:
+            raise ObjectStorageError("未知的对象存储凭据配置")
         environment = os.getenv("SKILL_SQUARE_ENV", "development").strip().lower()
         if environment not in {"development", "test", "production"}:
             raise ObjectStorageError("SKILL_SQUARE_ENV 只支持 development/test/production")
@@ -70,12 +76,30 @@ class ObjectStoreSettings:
             raise ObjectStorageError("SKILL_SQUARE_OBJECT_STORAGE_BACKEND 只支持 local/minio/s3")
         if backend in {"minio", S3_PROVIDER}:
             backend = S3_PROVIDER
+        application_access_key = os.getenv("SKILL_SQUARE_MINIO_ACCESS_KEY", "").strip()
+        application_secret_key = os.getenv("SKILL_SQUARE_MINIO_SECRET_KEY", "").strip()
+        if credential_profile == "security_worker":
+            worker_access_key = os.getenv("SKILL_SQUARE_WORKER_MINIO_ACCESS_KEY", "").strip()
+            worker_secret_key = os.getenv("SKILL_SQUARE_WORKER_MINIO_SECRET_KEY", "").strip()
+            if environment == "production" and (not worker_access_key or not worker_secret_key):
+                raise ObjectStorageError("生产环境必须配置独立的安全扫描 Worker MinIO 凭据")
+            access_key = worker_access_key or application_access_key
+            secret_key = worker_secret_key or application_secret_key
+            if (
+                environment == "production"
+                and access_key == application_access_key
+                and secret_key == application_secret_key
+            ):
+                raise ObjectStorageError("生产环境安全扫描 Worker 不得复用 API MinIO 凭据")
+        else:
+            access_key = application_access_key
+            secret_key = application_secret_key
         settings = cls(
             backend=backend,
             endpoint_url=os.getenv("SKILL_SQUARE_OBJECT_STORAGE_ENDPOINT", "").strip(),
             region=os.getenv("SKILL_SQUARE_OBJECT_STORAGE_REGION", "us-east-1").strip() or "us-east-1",
-            access_key=os.getenv("SKILL_SQUARE_MINIO_ACCESS_KEY", "").strip(),
-            secret_key=os.getenv("SKILL_SQUARE_MINIO_SECRET_KEY", "").strip(),
+            access_key=access_key,
+            secret_key=secret_key,
             submissions_bucket=os.getenv(
                 "SKILL_SQUARE_OBJECT_STORAGE_SUBMISSIONS_BUCKET",
                 "skill-square-submissions",
@@ -117,14 +141,14 @@ class SkillSquareObjectStore:
     def backend(self) -> str:
         return self.settings.backend
 
-    def ensure_ready(self) -> None:
+    def ensure_ready(self, *, buckets: tuple[str, ...] | None = None) -> None:
         if self.backend == LOCAL_PROVIDER:
             (self.project_root / "storage" / "submissions").mkdir(parents=True, exist_ok=True)
             (self.project_root / "storage" / "artifacts").mkdir(parents=True, exist_ok=True)
             (self.project_root / "storage" / "security").mkdir(parents=True, exist_ok=True)
             return
         client = self._client()
-        for bucket in (self.settings.submissions_bucket, self.settings.artifacts_bucket):
+        for bucket in buckets or (self.settings.submissions_bucket, self.settings.artifacts_bucket):
             try:
                 client.head_bucket(Bucket=bucket)
                 versioning = client.get_bucket_versioning(Bucket=bucket)

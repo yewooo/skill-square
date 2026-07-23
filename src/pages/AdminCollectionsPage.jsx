@@ -67,7 +67,7 @@ export default function AdminCollectionsPage() {
     setLoading(true)
     try {
       const [collectionPayload, catalogPayload] = await Promise.all([
-        api('/api/admin/collections', {}, 'admin'),
+        api('/api/admin/collections'),
         api('/api/v1/skills/search?page_size=100&sort=name'),
       ])
       const rows = collectionPayload.items || []
@@ -152,8 +152,8 @@ export default function AdminCollectionsPage() {
     setBusy(true)
     try {
       const result = selectedId === 'new'
-        ? await api('/api/admin/collections', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload()) }, 'admin')
-        : await api(`/api/admin/collections/${selectedId}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ revision: form.revision, ...payload() }) }, 'admin')
+        ? await api('/api/admin/collections', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload()) })
+        : await api(`/api/admin/collections/${selectedId}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ revision: form.revision, ...payload() }) })
       setNotice(selectedId === 'new' ? '合集草稿已创建' : '合集内容与顺序已保存')
       await loadData(result.collection_id)
     } catch (error) {
@@ -167,7 +167,7 @@ export default function AdminCollectionsPage() {
     if (selectedId === 'new') { setNotice('error:请先保存合集草稿'); return }
     setBusy(true)
     try {
-      const result = await api(`/api/admin/collections/${selectedId}/status`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ revision: form.revision, status }) }, 'admin')
+      const result = await api(`/api/admin/collections/${selectedId}/status`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ revision: form.revision, status }) })
       setNotice(status === 'published' ? '合集已发布到广场' : status === 'archived' ? '合集已从广场归档' : '合集已恢复为草稿')
       await loadData(result.collection_id)
     } catch (error) {
@@ -182,7 +182,7 @@ export default function AdminCollectionsPage() {
     if (!window.confirm(`确定删除合集“${form.title}”吗？`)) return
     setBusy(true)
     try {
-      await api(`/api/admin/collections/${selectedId}`, { method: 'DELETE' }, 'admin')
+      await api(`/api/admin/collections/${selectedId}`, { method: 'DELETE' })
       setNotice('合集已删除')
       await loadData('')
     } catch (error) {

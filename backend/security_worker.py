@@ -47,6 +47,23 @@ LEASE_SECONDS = 300
 RULES_PATH = PROJECT_ROOT / "backend" / "security_rules" / "skill-square.yml"
 
 
+def _resolve_verdict(
+    findings: list[dict[str, Any]],
+    *,
+    missing_required_scanners: bool,
+) -> str:
+    if any(finding["is_blocking"] for finding in findings):
+        return "blocked"
+    if missing_required_scanners:
+        return "failed"
+    if any(
+        SEVERITY_ORDER[finding["severity"]] >= SEVERITY_ORDER["medium"]
+        for finding in findings
+    ):
+        return "review_required"
+    return "passed"
+
+
 def _required_scanners() -> set[str]:
     environment = os.getenv("SKILL_SQUARE_ENV", "development").strip().lower()
     configured = {
@@ -76,7 +93,10 @@ def _enabled_scanners() -> set[str]:
 
 
 def _object_store() -> SkillSquareObjectStore:
-    return SkillSquareObjectStore(PROJECT_ROOT, ObjectStoreSettings.from_env())
+    return SkillSquareObjectStore(
+        PROJECT_ROOT,
+        ObjectStoreSettings.from_env(credential_profile="security_worker"),
+    )
 
 
 def _claim_job() -> dict[str, Any] | None:
@@ -260,16 +280,11 @@ def _complete_job(
         )
     else:
         final_risk = "info"
-    if any(finding["is_blocking"] for finding in all_findings):
-        final_verdict = "blocked"
-    elif any(
-        SEVERITY_ORDER[finding["severity"]] >= SEVERITY_ORDER["medium"]
-        for finding in all_findings
-    ):
-        final_verdict = "review_required"
-    else:
-        final_verdict = "passed"
-    run_status = "completed"
+    final_verdict = _resolve_verdict(
+        all_findings,
+        missing_required_scanners=bool(missing_scanners),
+    )
+    run_status = "failed" if missing_scanners else "completed"
     submission_security_status = final_verdict
     failure_code: str | None = None
     failure_message: str | None = None
@@ -295,9 +310,6 @@ def _complete_job(
         },
     }
     if missing_scanners:
-        run_status = "failed"
-        final_verdict = "failed"
-        submission_security_status = "failed"
         failure_code = "required_scanner_unavailable"
         failure_message = f"必需扫描器尚未完成：{', '.join(missing_scanners)}"
 
@@ -873,7 +885,7 @@ def process_once(store: SkillSquareObjectStore | None = None) -> bool:
 
 def run(*, once: bool, poll_seconds: float) -> int:
     store = _object_store()
-    store.ensure_ready()
+    store.ensure_ready(buckets=(store.settings.submissions_bucket,))
     open_pool()
     try:
         if once:

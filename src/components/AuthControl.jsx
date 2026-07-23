@@ -99,7 +99,7 @@ export default function AuthControl({ portal = false }) {
         <div className="account-dropdown" role="menu">
           <div className="account-identity">
             <span className="account-dropdown-avatar">{identity.avatar_url ? <img src={identity.avatar_url} alt="" /> : accountAvatarLabel(identity)}</span>
-            <div><strong>{identity.display_name}</strong><em>{identitySourceLabel(identity)}</em><small>{identity.role === 'admin' ? '广场管理员' : '普通用户'}</small></div>
+            <div><strong>{identity.display_name}</strong><em>{identitySourceLabel()}</em><small>{identity.role === 'admin' ? '广场管理员' : '普通用户'}</small></div>
           </div>
           <div className={`account-mini-stats${workspaceLoading ? ' loading' : ''}`} aria-label="我的提交状态">
             <span><small>待审核</small><b>{workspace?.stats?.pending ?? '—'}</b></span>
