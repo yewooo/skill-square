@@ -1,0 +1,71 @@
+# Local configuration and secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.local
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Node / Vite
+node_modules/
+dist/
+.vite/
+coverage/
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# Python
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+*.egg-info/
+
+# Local runtime and object-storage data
+storage/
+uploads/
+tmp/
+temp/
+minio-data/
+data/minio/
+.minio.sys/
+backups/
+*.dump
+*.backup
+*.pid
+*.log
+
+# Browser, test, and generated work artifacts
+.playwright-cli/
+playwright-report/
+test-results/
+output/playwright/
+.weekly-report-work/
+
+# Internal project documentation (kept locally, not published)
+docs/
+ITERATION_LOG.md
+Skill_Square项目工作周报_*.docx
+
+# Editors and operating systems
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

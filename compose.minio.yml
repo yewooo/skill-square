@@ -1,0 +1,116 @@
+name: platform-storage
+
+services:
+  minio:
+    build:
+      context: .
+      dockerfile: infra/minio/Dockerfile
+      args:
+        MINIO_VERSION: RELEASE.2025-10-15T17-29-55Z
+    image: platform-minio:release-2025-10-15
+    container_name: platform-minio
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?MINIO_ROOT_PASSWORD is required}
+      MINIO_BROWSER_REDIRECT_URL: http://127.0.0.1:19001
+    command: ["server", "/data", "--console-address", ":9001"]
+    ports:
+      - "127.0.0.1:19000:9000"
+      - "127.0.0.1:19001:9001"
+    volumes:
+      - platform_minio_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+
+  minio-init:
+    image: minio/mc:RELEASE.2025-08-13T08-35-41Z
+    container_name: platform-minio-init
+    depends_on:
+      minio:
+        condition: service_healthy
+    restart: "no"
+    env_file:
+      - .env
+    environment:
+      MINIO_APPLY_LIFECYCLE: ${MINIO_APPLY_LIFECYCLE:-0}
+    volumes:
+      - ./infra/minio/policies:/policies:ro
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        mc alias set local http://minio:9000 "$${MINIO_ROOT_USER}" "$${MINIO_ROOT_PASSWORD}"
+        mc mb --ignore-existing --with-versioning local/skill-square-submissions
+        mc mb --ignore-existing --with-versioning local/skill-square-artifacts
+        mc mb --ignore-existing --with-versioning local/agent-user-files
+        mc mb --ignore-existing --with-versioning local/agent-runtime-artifacts
+
+        mc admin user add local "$${SKILL_SQUARE_MINIO_ACCESS_KEY}" "$${SKILL_SQUARE_MINIO_SECRET_KEY}"
+        mc admin policy create local skill-square-app /policies/skill-square-app.json
+        mc admin policy attach local skill-square-app --user "$${SKILL_SQUARE_MINIO_ACCESS_KEY}"
+
+        mc admin user add local "$${AGENT_MINIO_ACCESS_KEY}" "$${AGENT_MINIO_SECRET_KEY}"
+        mc admin policy create local agent-app /policies/agent-app.json
+        mc admin policy attach local agent-app --user "$${AGENT_MINIO_ACCESS_KEY}"
+
+        if [ "$${MINIO_APPLY_LIFECYCLE}" = "1" ]; then
+          for bucket in skill-square-submissions skill-square-artifacts agent-user-files agent-runtime-artifacts; do
+            mc ilm rule remove --all --force "local/$${bucket}" >/dev/null 2>&1 || true
+          done
+
+          mc ilm rule add --noncurrent-expire-days 30 local/skill-square-submissions
+          mc ilm rule add --expire-delete-marker local/skill-square-submissions
+
+          mc ilm rule add --noncurrent-expire-days 30 local/agent-user-files
+          mc ilm rule add --expire-delete-marker local/agent-user-files
+
+          mc ilm rule add --expire-days 30 local/agent-runtime-artifacts
+          mc ilm rule add --noncurrent-expire-days 7 local/agent-runtime-artifacts
+          mc ilm rule add --expire-delete-marker local/agent-runtime-artifacts
+        fi
+
+  minio-maintenance:
+    image: minio/mc:RELEASE.2025-08-13T08-35-41Z
+    container_name: platform-minio-maintenance
+    depends_on:
+      minio-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      MINIO_MAINTENANCE_INTERVAL_SECONDS: ${MINIO_MAINTENANCE_INTERVAL_SECONDS:-86400}
+      MINIO_INCOMPLETE_UPLOAD_MAX_AGE: ${MINIO_INCOMPLETE_UPLOAD_MAX_AGE:-1d}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        mc alias set square http://minio:9000 "$${SKILL_SQUARE_MINIO_ACCESS_KEY}" "$${SKILL_SQUARE_MINIO_SECRET_KEY}"
+        mc alias set agent http://minio:9000 "$${AGENT_MINIO_ACCESS_KEY}" "$${AGENT_MINIO_SECRET_KEY}"
+        while true; do
+          started_at="$$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "{\"event\":\"multipart_cleanup_started\",\"at\":\"$${started_at}\"}"
+          failures=0
+          for target in \
+            square/skill-square-submissions \
+            square/skill-square-artifacts \
+            agent/agent-user-files \
+            agent/agent-runtime-artifacts; do
+            if ! mc rm --incomplete --recursive --force \
+              --older-than "$${MINIO_INCOMPLETE_UPLOAD_MAX_AGE}" \
+              --json "$${target}"; then
+              failures=$$((failures + 1))
+            fi
+          done
+          completed_at="$$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "{\"event\":\"multipart_cleanup_completed\",\"at\":\"$${completed_at}\",\"failures\":$${failures}}"
+          sleep "$${MINIO_MAINTENANCE_INTERVAL_SECONDS}" &
+          wait $$!
+        done
+
+volumes:
+  platform_minio_data:
+    name: platform-minio-data

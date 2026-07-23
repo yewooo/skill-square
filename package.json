@@ -1,0 +1,26 @@
+{
+  "name": "skill-square",
+  "private": true,
+  "version": "0.15.0",
+  "description": "Open Skill catalog, review, publishing, and Agent integration platform.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yewooo/skill-square.git"
+  },
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0",
+    "build": "vite build",
+    "preview": "vite preview --host 0.0.0.0"
+  },
+  "dependencies": {
+    "lucide-react": "^0.468.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-markdown": "^9.1.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "vite": "^6.0.7"
+  }
+}
