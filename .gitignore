@@ -30,10 +30,23 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .hypothesis/
+.cache/
 .coverage
 .coverage.*
 htmlcov/
 *.egg-info/
+*.prof
+
+# Local databases and security scanner output
+*.db
+*.sqlite
+*.sqlite3
+.semgrep/
+.semgrep_logs/
+.osv-scanner/
+*.sarif
+*.spdx.json
+*.cdx.json
 
 # Local runtime and object-storage data
 storage/
@@ -66,6 +79,7 @@ Skill_Square项目工作周报_*.docx
 Thumbs.db
 .idea/
 .vscode/
+.codex/
 *.swp
 *.swo
 *~

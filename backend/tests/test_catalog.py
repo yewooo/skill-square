@@ -3,11 +3,11 @@ from __future__ import annotations
 import unittest
 from unittest.mock import MagicMock, patch
 
-from backend.main import search_skills
+from backend.catalog import search_skills
 
 
 class CatalogSearchTests(unittest.TestCase):
-    @patch("backend.main.connection")
+    @patch("backend.catalog.connection")
     def test_recommended_sort_combines_downloads_and_freshness(self, mocked_connection: MagicMock) -> None:
         connection = MagicMock()
         count_cursor = MagicMock()
@@ -48,7 +48,7 @@ class CatalogSearchTests(unittest.TestCase):
         self.assertEqual(parameters, [20, 0])
         self.assertEqual(result["facets"]["security_signals"]["scripted"], 0)
 
-    @patch("backend.main.connection")
+    @patch("backend.catalog.connection")
     def test_catalog_filters_and_keyword_relevance_are_server_side(self, mocked_connection: MagicMock) -> None:
         connection = MagicMock()
         count_cursor = MagicMock()

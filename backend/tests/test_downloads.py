@@ -3,7 +3,7 @@ from __future__ import annotations
 import unittest
 from unittest.mock import MagicMock, patch
 
-from backend.main import download_public_artifact
+from backend.catalog import download_public_artifact
 
 
 class ArtifactDownloadTests(unittest.TestCase):
@@ -33,9 +33,9 @@ class ArtifactDownloadTests(unittest.TestCase):
         counter_context.__exit__.return_value = False
 
         with patch(
-            "backend.main.connection",
+            "backend.catalog.connection",
             side_effect=[reader_context, counter_context],
-        ), patch("backend.main._read_storage_bytes", return_value=b"archive"):
+        ), patch("backend.catalog._read_storage_bytes", return_value=b"archive"):
             response = download_public_artifact("sav_demo")
 
         select_sql = reader.execute.call_args.args[0].lower()

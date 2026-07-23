@@ -6,13 +6,13 @@ from unittest.mock import MagicMock, patch
 
 from fastapi import HTTPException
 
-from backend.main import (
+from backend.collections import (
     COLLECTION_ITEM_SELECT,
     CollectionItemInput,
-    _replace_collection_items,
-    _serialize_collection,
     get_public_collection,
     list_public_collections,
+    replace_collection_items,
+    serialize_collection,
 )
 
 
@@ -24,7 +24,7 @@ def connection_context(connection: MagicMock) -> MagicMock:
 
 
 class PublicCollectionTests(unittest.TestCase):
-    @patch("backend.main.connection")
+    @patch("backend.collections.connection")
     def test_list_returns_empty_catalog_without_extra_item_query(self, mocked_connection: MagicMock) -> None:
         connection = MagicMock()
         connection.execute.return_value.fetchall.return_value = []
@@ -35,7 +35,7 @@ class PublicCollectionTests(unittest.TestCase):
         self.assertEqual(result, {"items": [], "total": 0})
         self.assertEqual(connection.execute.call_count, 1)
 
-    @patch("backend.main.connection")
+    @patch("backend.collections.connection")
     def test_detail_hides_unpublished_collection(self, mocked_connection: MagicMock) -> None:
         connection = MagicMock()
         connection.execute.return_value.fetchone.return_value = None
@@ -64,7 +64,7 @@ class PublicCollectionTests(unittest.TestCase):
             for index in range(1, 6)
         ]
 
-        result = _serialize_collection(row, skills, preview=True)
+        result = serialize_collection(row, skills, preview=True)
 
         self.assertEqual(result["skill_count"], 5)
         self.assertEqual(result["total_downloads"], 15)
@@ -82,7 +82,7 @@ class PublicCollectionTests(unittest.TestCase):
         ]
 
         with self.assertRaises(HTTPException) as raised:
-            _replace_collection_items(connection, 1, items)
+            replace_collection_items(connection, 1, items)
 
         self.assertEqual(raised.exception.status_code, 422)
         connection.execute.assert_not_called()

@@ -9,7 +9,7 @@ from zipfile import ZipFile
 
 from fastapi import HTTPException
 
-from backend.main import preview_public_artifact_file
+from backend.catalog import preview_public_artifact_file
 
 
 def connection_context(connection: MagicMock) -> MagicMock:
@@ -25,7 +25,7 @@ class PublicSkillFilePreviewTests(unittest.TestCase):
             preview_public_artifact_file("sav_demo", "../secret.txt")
         self.assertEqual(raised.exception.status_code, 400)
 
-    @patch("backend.main.connection")
+    @patch("backend.catalog.connection")
     def test_returns_safe_text_from_immutable_zip(self, mocked_connection: MagicMock) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -45,7 +45,10 @@ class PublicSkillFilePreviewTests(unittest.TestCase):
             }
             mocked_connection.return_value = connection_context(connection)
 
-            with patch("backend.main.PROJECT_ROOT", root):
+            with patch("backend.catalog._published_object", return_value="artifact.zip"), patch(
+                "backend.catalog._read_storage_bytes",
+                return_value=artifact.read_bytes(),
+            ):
                 result = preview_public_artifact_file("sav_demo", "SKILL.md")
 
         self.assertEqual(result["path"], "SKILL.md")

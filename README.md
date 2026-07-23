@@ -83,18 +83,22 @@ Agent 登录和安装联动需要另行启动 Agent 服务并完成双方配置�
 
 ```text
 backend/
-  migrations/       PostgreSQL schema 迁移
-  tests/            API、审核、制品和安全边界测试
-  main.py           FastAPI 应用入口
+  auth.py             OIDC 登录、Session 与身份映射
+  catalog.py          Skill 搜索、详情、预览与下载接口
+  collections.py      公开合集与管理员合集接口
+  dependencies.py     共享权限依赖
+  migrations/         PostgreSQL schema 迁移
+  tests/              API、审核、制品和安全边界测试
+  main.py             FastAPI 入口与提交、创建、审核流程
 infra/
-  minio/            本地对象存储镜像与权限策略
-public/             示例 Skill 和静态资源
+  minio/              本地对象存储镜像与权限策略
+public/               示例 Skill 和静态资源
 src/
-  components/       通用界面组件
-  data/             页面数据整理
-  lib/              浏览器请求封装
-  pages/            页面级组件
-  App.jsx           首页与前端路由入口
+  components/         通用界面组件
+  data/               页面数据整理
+  lib/                浏览器请求封装
+  pages/              页面级组件
+  App.jsx             首页与前端路由入口
 ```
 
 ## 验证
