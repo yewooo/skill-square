@@ -9,6 +9,8 @@ import {
   RotateCcw,
   Save,
   Send,
+  ShieldAlert,
+  ShieldCheck,
   Trash2,
   UploadCloud,
   X,
@@ -39,6 +41,21 @@ const eventLabels = {
   changes_requested: '管理员退回修改',
   unpublished: '管理员下架',
   restored: '恢复发布',
+  security_scan_queued: '进入安全扫描队列',
+  security_scan_completed: '安全扫描完成',
+  security_scan_failed: '安全扫描失败',
+  security_rescan_requested: '请求重新扫描',
+}
+
+const securityLabels = {
+  not_scanned: ['尚未扫描', '上传制品还没有生成安全报告。'],
+  queued: ['正在等待安全扫描', '任务已持久保存，页面关闭后仍会继续。'],
+  running: ['正在进行安全扫描', '平台正在核验与当前制品摘要绑定的内容。'],
+  passed: ['自动扫描通过', '当前规则范围内没有发现阻断风险，仍需人工审核。'],
+  review_required: ['需要人工确认', '扫描发现需要审核员确认的能力或内容。'],
+  blocked: ['存在阻断风险', '当前制品不能批准发布，请根据报告修改后重新上传。'],
+  failed: ['安全扫描失败', '平台不会把扫描失败当作安全通过。'],
+  stale: ['安全报告已失效', '制品已经变化，需要重新扫描。'],
 }
 
 const emptyForm = {
@@ -48,6 +65,7 @@ const emptyForm = {
 
 export default function SubmissionDetailModal({ publicId, onClose, onChanged, flash }) {
   const [detail, setDetail] = useState(null)
+  const [securityReport, setSecurityReport] = useState(null)
   const [form, setForm] = useState(emptyForm)
   const [archive, setArchive] = useState(null)
   const [busy, setBusy] = useState(false)
@@ -55,8 +73,12 @@ export default function SubmissionDetailModal({ publicId, onClose, onChanged, fl
 
   const load = async () => {
     try {
-      const data = await api(`/api/me/submissions/${publicId}`)
+      const [data, report] = await Promise.all([
+        api(`/api/me/submissions/${publicId}`),
+        api(`/api/me/submissions/${publicId}/security-report`),
+      ])
       setDetail(data)
+      setSecurityReport(report)
       setForm({
         title: data.title || '', description: data.description || '', category: data.category || '其他',
         license: data.license || '未声明', version: data.version || '0.1.0',
@@ -69,6 +91,11 @@ export default function SubmissionDetailModal({ publicId, onClose, onChanged, fl
   }
 
   useEffect(() => { load() }, [publicId])
+  useEffect(() => {
+    if (!['queued', 'running'].includes(detail?.security_status)) return undefined
+    const timer = window.setInterval(load, 2500)
+    return () => window.clearInterval(timer)
+  }, [detail?.security_status, publicId])
 
   const editable = detail && ['draft', 'changes_requested'].includes(detail.status)
   const field = (key) => (event) => setForm((current) => ({ ...current, [key]: event.target.value }))
@@ -106,7 +133,7 @@ export default function SubmissionDetailModal({ publicId, onClose, onChanged, fl
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ comment: detail.status === 'changes_requested' ? '已按审核意见修改并重新提交' : '提交人工审核' }),
         })
-        flash('已进入人工审核队列')
+        flash('已重新进入安全扫描队列')
       } else if (action === 'withdraw') {
         await api(`/api/submissions/${publicId}/withdraw`, {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -132,7 +159,7 @@ export default function SubmissionDetailModal({ publicId, onClose, onChanged, fl
 
   return <div className="submission-dialog-layer" role="dialog" aria-modal="true" aria-label="提交详情">
     <button className="submission-dialog-backdrop" onClick={onClose} aria-label="关闭提交详情" />
-    <section className={`submission-detail-dialog ${detail && (detail.latest_review_comment || detail.reviews?.[0]?.comment) ? 'has-review' : ''}`}>
+    <section className={`submission-detail-dialog has-security ${detail && (detail.latest_review_comment || detail.reviews?.[0]?.comment) ? 'has-review' : ''}`}>
       <header>
         <div className="submission-dialog-title">
           <span>{detail?.source_type === 'repository' ? <GitBranch size={23} /> : <FileArchive size={23} />}</span>
@@ -146,6 +173,15 @@ export default function SubmissionDetailModal({ publicId, onClose, onChanged, fl
         {detail.latest_review_comment || detail.reviews?.[0]?.comment ? <div className="review-callout">
           <AlertCircle size={19} /><span><b>最新审核意见</b><p>{detail.latest_review_comment || detail.reviews[0].comment}</p></span>
         </div> : null}
+        {(() => {
+          const [label, copy] = securityLabels[detail.security_status] || securityLabels.not_scanned
+          const active = ['queued', 'running'].includes(detail.security_status)
+          return <div className={`submission-security-callout security-${detail.security_status || 'not_scanned'}`}>
+            {active ? <LoaderCircle className="spin" size={19} /> : detail.security_status === 'passed' ? <ShieldCheck size={19} /> : <ShieldAlert size={19} />}
+            <span><b>{label}</b><p>{copy}{securityReport?.completed_at ? ` · ${formatDate(securityReport.completed_at)}` : ''}</p></span>
+            {securityReport?.findings?.length ? <em>{securityReport.findings.length} 项</em> : null}
+          </div>
+        })()}
 
         <div className="submission-detail-grid">
           <div className="submission-edit-panel">

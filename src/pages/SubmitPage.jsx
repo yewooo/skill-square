@@ -198,7 +198,7 @@ export default function SubmitPage() {
       } else {
         await api('/api/submissions/repository', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...form, save_as_draft: draft }) })
       }
-      flash(draft ? '草稿已保存' : '已进入人工审核队列')
+      flash(draft ? '草稿已保存，安全扫描已排队' : '安全扫描已排队，通过后进入人工审核')
       refresh()
     } catch (error) {
       flash(error.message, true)
@@ -211,7 +211,7 @@ export default function SubmitPage() {
     <div className="app-shell portal-shell">
       <SubmitHeader />
       <main className="submit-page">
-        <section className="page-intro"><span className="eyebrow"><PackageCheck size={15} />社区发布中心</span><h1>提交一个开源 Skill</h1><p>上传完整 ZIP 或登记公开仓库。平台完成结构检查后，由管理员人工审核再公开。</p></section>
+        <section className="page-intro"><span className="eyebrow"><PackageCheck size={15} />安全发布中心</span><h1>提交一个开源 Skill</h1><p>上传完整 ZIP 或登记公开仓库。制品先进入隔离扫描，通过安全策略和人工审核后才会公开。</p></section>
         <div className="submit-layout">
           <section className="submit-card">
             <div className="mode-tabs"><button className={mode === 'zip' ? 'active' : ''} onClick={() => setMode('zip')}><FileArchive size={18} />上传 ZIP</button><button className={mode === 'repository' ? 'active' : ''} onClick={() => setMode('repository')}><Github size={18} />公开仓库</button></div>
@@ -220,7 +220,7 @@ export default function SubmitPage() {
             </div>
           </section>
           <aside className="submit-aside">
-            <div><Info size={20} /><span><b>提交不会立即公开</b><p>所有新内容都先进入人工审核，未完善的 Skill 可以先存草稿。</p></span></div>
+            <div><Info size={20} /><span><b>提交不会立即公开</b><p>所有新内容先进入隔离扫描，再由管理员审核；未完善的 Skill 可以先存草稿。</p></span></div>
             <div><FileText size={20} /><span><b>Skill 不只是 MD</b><p>我们同时接收脚本、依赖、参考资料和静态资源，并逐项展示。</p></span></div>
             <div><ShieldCheck size={20} /><span><b>来源与风险透明</b><p>公开来源、许可证、文件摘要和扫描结果都会保留。</p></span></div>
             <a href="/admin"><LayoutGrid size={17} />查看管理员审核 Demo</a>

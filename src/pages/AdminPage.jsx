@@ -72,6 +72,21 @@ const adminEventLabels = {
   changes_requested: '退回修改',
   unpublished: '下架 Skill',
   restored: '恢复发布',
+  security_scan_queued: '进入安全扫描队列',
+  security_scan_completed: '安全扫描完成',
+  security_scan_failed: '安全扫描失败',
+  security_rescan_requested: '请求重新扫描',
+}
+
+const securityStatusMeta = {
+  not_scanned: ['尚未扫描', 'neutral'],
+  queued: ['排队中', 'warning'],
+  running: ['扫描中', 'warning'],
+  passed: ['自动扫描通过', 'success'],
+  review_required: ['需要人工确认', 'orange'],
+  blocked: ['存在阻断风险', 'danger'],
+  failed: ['扫描失败', 'danger'],
+  stale: ['报告已失效', 'neutral'],
 }
 
 const emptyFilters = {
@@ -101,13 +116,14 @@ function QueueFilters({ filters, onChange, onReset }) {
 }
 
 function QueueCard({ item, selected, onClick }) {
+  const [securityLabel] = securityStatusMeta[item.security_status] || ['尚未扫描']
   const risk = item.source_type === 'repository' && item.repository_sync_status !== 'synced'
     ? item.repository_sync_status === 'failed' ? '同步失败' : '待同步仓库'
-    : item.scan_summary?.script_count ? `${item.scan_summary.script_count} 个脚本` : '仅指令文件'
+    : securityLabel
   return <button className={`queue-card ${selected ? 'active' : ''}`} onClick={onClick}>
     <span className="queue-card-top"><i><FileArchive size={19} /></i><span><b>{item.title}</b><small>{item.public_id}</small></span><ChevronRight size={17} /></span>
     <p>{item.description || '暂无描述'}</p>
-    <span className="queue-meta"><em>{item.category}</em><em className={item.scan_summary?.script_count ? 'risk' : ''}>{risk}</em><small>{formatDate(item.submitted_at)}</small></span>
+    <span className="queue-meta"><em>{item.category}</em><em className={['blocked', 'failed'].includes(item.security_status) ? 'risk' : ''}>{risk}</em><small>{formatDate(item.submitted_at)}</small></span>
   </button>
 }
 
@@ -145,11 +161,29 @@ function FileList({ files }) {
   </div>
 }
 
-function RiskPanel({ detail }) {
+function RiskPanel({ detail, report, onRescan, busy }) {
   const scan = detail.scan_summary || {}
   const permissions = detail.metadata?.declared_permissions || []
-  return <div className="risk-layout">
-    <section className="risk-block"><h3><Gauge size={18} />自动扫描</h3><div className="scan-list">
+  const findings = report?.findings || []
+  const stages = report?.summary?.stages || {}
+  const [securityLabel, securityTone] = securityStatusMeta[detail.security_status] || ['尚未扫描', 'neutral']
+  return <>
+    <section className={`security-report-banner ${securityTone}`}>
+      <span>{['queued', 'running'].includes(detail.security_status) ? <LoaderCircle className="spin" size={20} /> : detail.security_status === 'passed' ? <ShieldCheck size={20} /> : <ShieldAlert size={20} />}</span>
+      <div><b>{securityLabel}</b><p>{report?.scan_run_id ? `策略 ${report.policy_version} · 风险等级 ${report.risk_level}` : '还没有与当前制品摘要绑定的安全报告。'}</p></div>
+      <button type="button" disabled={busy || ['queued', 'running'].includes(detail.security_status)} onClick={onRescan}><RefreshCw size={15} />重新扫描</button>
+    </section>
+    <div className="security-stage-grid">
+      {[
+        ['structural', '结构检查'],
+        ['malware', '恶意文件'],
+        ['secrets', '密钥泄漏'],
+        ['static_analysis', '代码分析'],
+        ['dependencies', '依赖漏洞'],
+      ].map(([key, label]) => <span key={key}><small>{label}</small><b>{stages[key] || '等待接入'}</b></span>)}
+    </div>
+    <div className="risk-layout">
+    <section className="risk-block"><h3><Gauge size={18} />结构扫描摘要</h3><div className="scan-list">
       <span><CheckCircle2 />SKILL.md 可解析<em>通过</em></span>
       <span><CheckCircle2 />危险命令特征<em>{scan.dangerous_commands || 0} 项</em></span>
       <span className={scan.network_access === 'review' ? 'needs-review' : ''}><AlertTriangle />网络访问<em>{scan.network_access === 'review' ? '需确认' : '未检出'}</em></span>
@@ -157,7 +191,14 @@ function RiskPanel({ detail }) {
       <span><CheckCircle2 />环境变量读取<em>{scan.env_vars || 0} 项</em></span>
     </div></section>
     <section className="risk-block"><h3><ShieldCheck size={18} />声明权限</h3><div className="tag-cloud">{permissions.length ? permissions.map((item) => <span key={item}>{item}</span>) : <small>未声明权限</small>}</div><h3 className="dependency-title"><Package size={18} />检测到的依赖</h3><div className="dependency-list">{(scan.dependencies || []).map((item) => <code key={item}>{item}</code>)}</div></section>
-  </div>
+    </div>
+    <section className="security-findings">
+      <header><ShieldAlert size={17} /><b>安全发现</b><span>{findings.length}</span></header>
+      {findings.length ? findings.map((finding) => <article key={finding.fingerprint} className={`severity-${finding.severity}`}>
+        <em>{finding.severity}</em><div><b>{finding.title}</b><p>{finding.evidence_redacted}</p><small>{finding.remediation}</small></div>{finding.is_blocking ? <strong>阻断</strong> : null}
+      </article>) : <div className="security-findings-empty"><ShieldCheck size={20} />当前报告没有发现结构扫描风险</div>}
+    </section>
+  </>
 }
 
 function ScriptRuntimeApproval({ detail, enabled, onEnabledChange, selectedIds, onSelectedIdsChange, environmentDigest, onEnvironmentDigestChange }) {
@@ -184,6 +225,7 @@ export default function AdminPage() {
   const [queue, setQueue] = useState([fallback])
   const [selected, setSelected] = useState(fallback.public_id)
   const [detail, setDetail] = useState(fallback)
+  const [securityReport, setSecurityReport] = useState(null)
   const [tab, setTab] = useState('files')
   const [status, setStatus] = useState('pending_review')
   const [unread, setUnread] = useState({})
@@ -236,8 +278,30 @@ export default function AdminPage() {
   }, [loadNotifications])
   useEffect(() => {
     if (!selected) return
-    api(`/api/admin/submissions/${selected}`, {}, 'admin').then(setDetail).catch(() => selected === fallback.public_id && setDetail(fallback))
+    Promise.all([
+      api(`/api/admin/submissions/${selected}`, {}, 'admin'),
+      api(`/api/admin/submissions/${selected}/security-report`, {}, 'admin'),
+    ]).then(([nextDetail, nextReport]) => {
+      setDetail(nextDetail)
+      setSecurityReport(nextReport)
+    }).catch(() => {
+      setSecurityReport(null)
+      if (selected === fallback.public_id) setDetail(fallback)
+    })
   }, [selected])
+  useEffect(() => {
+    if (!selected || !['queued', 'running'].includes(detail?.security_status)) return undefined
+    const timer = window.setInterval(() => {
+      Promise.all([
+        api(`/api/admin/submissions/${selected}`, {}, 'admin'),
+        api(`/api/admin/submissions/${selected}/security-report`, {}, 'admin'),
+      ]).then(([nextDetail, nextReport]) => {
+        setDetail(nextDetail)
+        setSecurityReport(nextReport)
+      }).catch(() => {})
+    }, 2500)
+    return () => window.clearInterval(timer)
+  }, [detail?.security_status, selected])
   useEffect(() => {
     setScriptRuntimeEnabled(false)
     setApprovedEntrypointIds([])
@@ -261,6 +325,7 @@ export default function AdminPage() {
     try {
       const synced = await api(`/api/admin/submissions/${detail.public_id}/sync-repository`, { method: 'POST' }, 'admin')
       setDetail(synced)
+      api(`/api/admin/submissions/${detail.public_id}/security-report`, {}, 'admin').then(setSecurityReport).catch(() => {})
       setNotice(`仓库已固定到 ${synced.source_commit_sha?.slice(0, 12)}`)
       await refreshAll()
     } catch (error) {
@@ -269,6 +334,22 @@ export default function AdminPage() {
     } finally {
       setBusy(false)
       window.setTimeout(() => setNotice(''), 4500)
+    }
+  }
+
+  const rescanSecurity = async () => {
+    setBusy(true)
+    try {
+      const report = await api(`/api/admin/submissions/${detail.public_id}/security-rescan`, { method: 'POST' }, 'admin')
+      setSecurityReport(report)
+      const refreshed = await api(`/api/admin/submissions/${detail.public_id}`, {}, 'admin')
+      setDetail(refreshed)
+      setNotice('已进入安全扫描队列')
+    } catch (error) {
+      setNotice(`error:${error.message}`)
+    } finally {
+      setBusy(false)
+      window.setTimeout(() => setNotice(''), 3500)
     }
   }
 
@@ -311,6 +392,8 @@ export default function AdminPage() {
 
   const [statusLabel, statusTone] = adminStatusLabels[detail?.status] || ['未知状态', 'neutral']
   const activeLabel = adminStatuses.find((item) => item.value === status)?.label || '提交'
+  const securityReady = ['passed', 'review_required'].includes(detail?.security_status)
+  const findingCount = securityReport?.findings?.length || 0
 
   return <div className="admin-shell">
     <AdminSidebar activeStatus={status} unread={unread} onChange={changeStatus} />
@@ -323,17 +406,17 @@ export default function AdminPage() {
             <header className="inspector-header"><div className="inspector-title"><span><FileArchive size={24} /></span><div><p>{detail.public_id}</p><h2>{detail.title}</h2></div></div><em className={`status-pill ${statusTone}`}>{statusLabel}</em></header>
             <div className="inspector-summary"><p>{detail.description}</p><dl><div><dt>提交人</dt><dd>{detail.submitter_name}<small>{detail.submitter_email}</small></dd></div><div><dt>版本 / 许可</dt><dd>v{detail.version}<small>{detail.license}</small></dd></div><div><dt>来源</dt><dd>{detail.source_type === 'zip' ? detail.original_filename : '公开仓库'}<small>{detail.source_type === 'zip' ? formatBytes(detail.file_size_bytes) : detail.source_subpath || detail.source_url}</small></dd></div><div><dt>类型</dt><dd>{detail.skill_type}<small>{detail.category}</small></dd></div></dl></div>
             <RepositorySyncBanner detail={detail} />
-            <div className="inspector-tabs"><button className={tab === 'files' ? 'active' : ''} onClick={() => setTab('files')}>文件结构 <span>{detail.scan_summary?.file_count || detail.files?.length || 0}</span></button><button className={tab === 'risk' ? 'active' : ''} onClick={() => setTab('risk')}>风险与权限 <span className="attention">2</span></button><button className={tab === 'history' ? 'active' : ''} onClick={() => setTab('history')}>审核记录 <span>{detail.events?.length || 0}</span></button></div>
-            <div className="inspector-body">{tab === 'files' ? <FileList files={detail.files || []} /> : tab === 'risk' ? <><RiskPanel detail={detail} /><ScriptRuntimeApproval detail={detail} enabled={scriptRuntimeEnabled} onEnabledChange={setScriptRuntimeEnabled} selectedIds={approvedEntrypointIds} onSelectedIdsChange={setApprovedEntrypointIds} environmentDigest={environmentDigest} onEnvironmentDigestChange={setEnvironmentDigest} /></> : <div className="review-history">{detail.events?.length ? detail.events.map((item, index) => <div key={`${item.created_at}-${index}`}><History size={18} /><span><b>{item.actor_name} · {adminEventLabels[item.event_type] || item.event_type}</b><p>{item.comment || `${item.from_status || '创建'} → ${item.to_status || '结束'}`}</p><small>{formatDate(item.created_at)}</small></span></div>) : <div className="queue-empty"><History size={24} /><b>暂无审核记录</b></div>}</div>}</div>
+            <div className="inspector-tabs"><button className={tab === 'files' ? 'active' : ''} onClick={() => setTab('files')}>文件结构 <span>{detail.scan_summary?.file_count || detail.files?.length || 0}</span></button><button className={tab === 'risk' ? 'active' : ''} onClick={() => setTab('risk')}>安全报告 {findingCount > 0 ? <span className="attention">{findingCount}</span> : <span>0</span>}</button><button className={tab === 'history' ? 'active' : ''} onClick={() => setTab('history')}>审核记录 <span>{detail.events?.length || 0}</span></button></div>
+            <div className="inspector-body">{tab === 'files' ? <FileList files={detail.files || []} /> : tab === 'risk' ? <><RiskPanel detail={detail} report={securityReport} onRescan={rescanSecurity} busy={busy} /><ScriptRuntimeApproval detail={detail} enabled={scriptRuntimeEnabled} onEnabledChange={setScriptRuntimeEnabled} selectedIds={approvedEntrypointIds} onSelectedIdsChange={setApprovedEntrypointIds} environmentDigest={environmentDigest} onEnvironmentDigestChange={setEnvironmentDigest} /></> : <div className="review-history">{detail.events?.length ? detail.events.map((item, index) => <div key={`${item.created_at}-${index}`}><History size={18} /><span><b>{item.actor_name} · {adminEventLabels[item.event_type] || item.event_type}</b><p>{item.comment || `${item.from_status || '创建'} → ${item.to_status || '结束'}`}</p><small>{formatDate(item.created_at)}</small></span></div>) : <div className="queue-empty"><History size={24} /><b>暂无审核记录</b></div>}</div>}</div>
             {['pending_review', 'approved', 'unpublished'].includes(detail.status) ? <footer className="review-footer"><label>{detail.status === 'approved' ? '下架原因' : detail.status === 'unpublished' ? '恢复说明' : '审核意见'}<textarea rows="2" value={comment} onChange={(e) => setComment(e.target.value)} placeholder={detail.status === 'pending_review' ? '必填：说明批准、拒绝或退回修改的依据' : '填写本次操作说明'} /></label><div>
               {detail.status === 'pending_review' && <>
                 {detail.source_type === 'repository' && detail.repository_sync_status !== 'synced' && <button className="review-button sync" disabled={busy} onClick={syncRepository}>{busy ? <LoaderCircle className="spin" size={17} /> : <RefreshCw size={17} />}同步并固定 commit</button>}
                 <button className="review-button reject" disabled={busy} onClick={() => decide('reject')}><XCircle size={17} />拒绝</button>
                 <button className="review-button changes" disabled={busy} onClick={() => decide('request_changes')}><RotateCcw size={17} />退回修改</button>
-                <button className="review-button approve" disabled={busy || (detail.source_type === 'repository' && detail.repository_sync_status !== 'synced')} onClick={() => decide('approve')} title={detail.source_type === 'repository' && detail.repository_sync_status !== 'synced' ? '请先同步仓库' : ''}>{busy ? <LoaderCircle className="spin" size={17} /> : <Check size={17} />}批准发布</button>
+                <button className="review-button approve" disabled={busy || !securityReady || (detail.source_type === 'repository' && detail.repository_sync_status !== 'synced')} onClick={() => decide('approve')} title={!securityReady ? '请先完成安全扫描并处理阻断风险' : detail.source_type === 'repository' && detail.repository_sync_status !== 'synced' ? '请先同步仓库' : ''}>{busy ? <LoaderCircle className="spin" size={17} /> : <Check size={17} />}批准发布</button>
               </>}
               {detail.status === 'approved' && <button className="review-button reject" disabled={busy} onClick={() => publicationAction('unpublish')}><Archive size={17} />下架 Skill</button>}
-              {detail.status === 'unpublished' && <button className="review-button approve" disabled={busy} onClick={() => publicationAction('restore')}><RotateCcw size={17} />恢复发布</button>}
+              {detail.status === 'unpublished' && <button className="review-button approve" disabled={busy || !securityReady} title={!securityReady ? '请先重新完成安全扫描' : ''} onClick={() => publicationAction('restore')}><RotateCcw size={17} />恢复发布</button>}
             </div></footer> : <footer className="review-status-note"><CheckCircle2 size={19} /><span><b>当前记录已完成处理</b><p>{detail.reviews?.[0]?.comment || '查看审核记录可了解完整状态变化。'}</p></span></footer>}
           </>}
         </section>

@@ -34,6 +34,14 @@ from backend.object_store import (
     object_ref_from_row,
 )
 from backend.repository import RepositorySyncError, materialize_github_repository
+from backend.security import (
+    SecurityPolicyError,
+    assert_submission_security_approvable,
+    load_security_report,
+    mark_submission_security_stale,
+    public_security_summary,
+    queue_security_scan,
+)
 from backend.storage_lifecycle import (
     bind_ready_object,
     mark_object_deleted,
@@ -65,7 +73,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="Skill Square API",
-    version="0.15.0",
+    version="0.16.0",
     description="Open-source Agent Skill discovery, creation, submission, review and download API.",
     lifespan=lifespan,
 )
@@ -819,6 +827,70 @@ def _record_event(
     )
 
 
+def _queue_submission_security(
+    conn,
+    submission: dict,
+    *,
+    trigger_type: str,
+    actor_id: int | None,
+    rescan: bool = False,
+) -> dict:
+    try:
+        scan_run = queue_security_scan(
+            conn,
+            dict(submission),
+            trigger_type=trigger_type,
+            requested_by_id=actor_id,
+        )
+    except SecurityPolicyError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    _record_event(
+        conn,
+        submission,
+        actor_id,
+        "security_rescan_requested" if rescan else "security_scan_queued",
+        submission.get("status"),
+        submission.get("status"),
+        "管理员请求重新安全扫描" if rescan else "制品已进入持久安全扫描队列",
+        {
+            "scan_run_id": scan_run["public_id"],
+            "artifact_sha256": scan_run["artifact_sha256"],
+            "policy_version": scan_run["policy_version"],
+        },
+    )
+    return dict(
+        conn.execute(
+            "select * from skill_square.submissions where id = %s",
+            (submission["id"],),
+        ).fetchone()
+    )
+
+
+def _pending_security_report(submission: dict) -> dict:
+    return {
+        "scan_run_id": None,
+        "artifact_digest": (
+            _digest_label(submission["artifact_sha256"])
+            if submission.get("artifact_sha256")
+            else None
+        ),
+        "status": submission.get("security_status") or "not_scanned",
+        "verdict": submission.get("security_verdict") or "pending",
+        "risk_level": submission.get("security_risk_level") or "unknown",
+        "policy_version": submission.get("security_policy_version"),
+        "scanner_bundle_digest": None,
+        "trigger_type": None,
+        "summary": {},
+        "failure": None,
+        "started_at": None,
+        "completed_at": None,
+        "created_at": None,
+        "scanners": [],
+        "findings": [],
+        "history": [],
+    }
+
+
 def _submission_detail(conn, public_id: str, submitter_id: int | None = None) -> dict | None:
     params: list[object] = [public_id]
     owner_clause = ""
@@ -1463,6 +1535,12 @@ def submit_creator_project(
                     conn, submission, identity.id, "submitted", None, "pending_review",
                     payload.comment or "由 Skill 创建器生成制品并提交人工审核",
                     {"creator_project_id": public_id, "project_revision": payload.revision},
+                )
+                submission = _queue_submission_security(
+                    conn,
+                    dict(submission),
+                    trigger_type="upload",
+                    actor_id=identity.id,
                 )
                 conn.execute(
                     """
@@ -2150,6 +2228,10 @@ def get_public_artifact_version(artifact_version_id: str) -> dict:
             "select path, size_bytes, sha256, media_type, file_kind, is_executable from skill_square.skill_files where artifact_version_id = %s order by path",
             (row["id"],),
         ).fetchall()
+        security_report = load_security_report(
+            conn,
+            submission_id=row["submission_id"],
+        )
     return {
         "artifact_version_id": row["public_id"],
         "skill_id": row["skill_public_id"],
@@ -2164,6 +2246,32 @@ def get_public_artifact_version(artifact_version_id: str) -> dict:
         "normalized_manifest": row["normalized_manifest"],
         "files": [dict(item) | {"digest": _digest_label(item["sha256"])} for item in files],
         "published_at": row["published_at"],
+        "security": public_security_summary(security_report),
+    }
+
+
+@app.get("/api/v1/skill-artifact-versions/{artifact_version_id}/security-summary")
+def get_public_artifact_security_summary(artifact_version_id: str) -> dict:
+    with connection() as conn:
+        row = conn.execute(
+            """
+            select v.submission_id
+            from skill_square.skill_artifact_versions v
+            where v.public_id = %s
+              and v.distribution_status = 'published'
+              and v.revocation_status = 'active'
+            """,
+            (artifact_version_id,),
+        ).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Skill 版本不存在或不可用")
+        report = load_security_report(
+            conn,
+            submission_id=row["submission_id"],
+        )
+    return {
+        "artifact_version_id": artifact_version_id,
+        **public_security_summary(report),
     }
 
 
@@ -2391,6 +2499,12 @@ async def submit_zip(
                     "上传 ZIP 并保存草稿" if status == "draft" else "上传 ZIP 并提交审核",
                     {"artifact_sha256": inspected["artifact_sha256"]},
                 )
+                row = _queue_submission_security(
+                    conn,
+                    dict(row),
+                    trigger_type="upload",
+                    actor_id=identity.id,
+                )
     except UniqueViolation as exc:
         _delete_storage_object(stored)
         raise HTTPException(status_code=409, detail="相同 ZIP 已有进行中的提交") from exc
@@ -2408,6 +2522,8 @@ def my_submissions(identity: Annotated[Identity, Depends(get_identity)]) -> list
             select s.public_id, s.title, s.source_type, coalesce(s.source_url, s.original_filename) as source,
                    s.source_url, s.source_subpath, s.original_filename, s.description, s.category, s.license,
                    s.version, s.status, s.updated_at, s.skill_type, s.revision,
+                   s.security_status, s.security_verdict, s.security_risk_level,
+                   s.security_policy_version,
                    cp.public_id as creator_project_public_id,
                    latest.decision as latest_review_decision,
                    latest.comment as latest_review_comment,
@@ -2434,6 +2550,30 @@ def my_submission(public_id: str, identity: Annotated[Identity, Depends(get_iden
     if not payload:
         raise HTTPException(status_code=404, detail="提交不存在")
     return payload
+
+
+@app.get("/api/me/submissions/{public_id}/security-report")
+def my_submission_security_report(
+    public_id: str,
+    identity: Annotated[Identity, Depends(get_identity)],
+) -> dict:
+    with connection() as conn:
+        submission = conn.execute(
+            """
+            select *
+            from skill_square.submissions
+            where public_id = %s and submitter_id = %s
+            """,
+            (public_id, identity.id),
+        ).fetchone()
+        if not submission:
+            raise HTTPException(status_code=404, detail="提交不存在")
+        report = load_security_report(
+            conn,
+            submission_id=submission["id"],
+            include_history=True,
+        )
+    return report or _pending_security_report(dict(submission))
 
 
 @app.patch("/api/submissions/{public_id}")
@@ -2499,6 +2639,11 @@ def update_submission(
                         (row["id"],),
                     ).fetchone()
                     conn.execute("delete from skill_square.submission_files where submission_id = %s", (row["id"],))
+                    mark_submission_security_stale(conn, row["id"])
+                    updated = conn.execute(
+                        "select * from skill_square.submissions where id = %s",
+                        (row["id"],),
+                    ).fetchone()
                 _record_event(
                     conn,
                     updated,
@@ -2605,6 +2750,12 @@ async def replace_submission_archive(
                     "用户替换 ZIP 文件",
                     {"artifact_sha256": inspected["artifact_sha256"]},
                 )
+                updated = _queue_submission_security(
+                    conn,
+                    dict(updated),
+                    trigger_type="archive_replaced",
+                    actor_id=identity.id,
+                )
     except UniqueViolation as exc:
         _delete_storage_object(stored)
         raise HTTPException(status_code=409, detail="相同 ZIP 已有进行中的提交") from exc
@@ -2653,6 +2804,13 @@ def resubmit_submission(
                 "pending_review",
                 payload.comment or "用户提交人工审核",
             )
+            if updated.get("artifact_sha256"):
+                updated = _queue_submission_security(
+                    conn,
+                    dict(updated),
+                    trigger_type="resubmitted",
+                    actor_id=identity.id,
+                )
     return _submission_payload(updated)
 
 
@@ -2840,6 +2998,54 @@ def admin_submission(public_id: str, _: Annotated[Identity, Depends(require_admi
     return payload
 
 
+@app.get("/api/admin/submissions/{public_id}/security-report")
+def admin_submission_security_report(
+    public_id: str,
+    _: Annotated[Identity, Depends(require_admin)],
+) -> dict:
+    with connection() as conn:
+        submission = conn.execute(
+            "select * from skill_square.submissions where public_id = %s",
+            (public_id,),
+        ).fetchone()
+        if not submission:
+            raise HTTPException(status_code=404, detail="提交不存在")
+        report = load_security_report(
+            conn,
+            submission_id=submission["id"],
+            include_history=True,
+        )
+    return report or _pending_security_report(dict(submission))
+
+
+@app.post("/api/admin/submissions/{public_id}/security-rescan", status_code=202)
+def admin_rescan_submission(
+    public_id: str,
+    admin: Annotated[Identity, Depends(require_admin)],
+) -> dict:
+    with connection() as conn:
+        with conn.transaction():
+            submission = conn.execute(
+                "select * from skill_square.submissions where public_id = %s for update",
+                (public_id,),
+            ).fetchone()
+            if not submission:
+                raise HTTPException(status_code=404, detail="提交不存在")
+            updated = _queue_submission_security(
+                conn,
+                dict(submission),
+                trigger_type="admin_rescan",
+                actor_id=admin.id,
+                rescan=True,
+            )
+            report = load_security_report(
+                conn,
+                submission_id=submission["id"],
+                include_history=True,
+            )
+    return report or _pending_security_report(updated)
+
+
 def _mark_repository_sync_failed(submission_id: int, admin_id: int, message: str) -> None:
     """Release a sync lease after any fetch or persistence failure."""
     safe_message = message[:1000]
@@ -2988,6 +3194,12 @@ def sync_repository_submission(
                         "artifact_sha256": inspected["artifact_sha256"],
                     },
                 )
+                updated = _queue_submission_security(
+                    conn,
+                    dict(updated),
+                    trigger_type="repository_synced",
+                    actor_id=admin.id,
+                )
                 result = _submission_detail(conn, public_id)
     except UniqueViolation as exc:
         _delete_storage_object(stored)
@@ -3027,6 +3239,11 @@ def review_submission(public_id: str, payload: ReviewRequest, admin: Annotated[I
                 )
                 if payload.decision != "approve" and script_approval is not None:
                     raise HTTPException(status_code=422, detail="只有批准发布时可以提交脚本运行授权")
+                if payload.decision == "approve":
+                    try:
+                        assert_submission_security_approvable(dict(row))
+                    except SecurityPolicyError as exc:
+                        raise HTTPException(status_code=409, detail=str(exc)) from exc
                 artifact_version = (
                     _publish_submission_artifact(
                         conn,
@@ -3132,6 +3349,10 @@ def restore_submission(
                     raise HTTPException(status_code=404, detail="提交不存在")
                 if row["status"] != "unpublished":
                     raise HTTPException(status_code=409, detail="只有已下架 Skill 可以恢复")
+                try:
+                    assert_submission_security_approvable(dict(row))
+                except SecurityPolicyError as exc:
+                    raise HTTPException(status_code=409, detail=str(exc)) from exc
                 updated = conn.execute(
                     """
                     update skill_square.submissions
