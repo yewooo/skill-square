@@ -56,7 +56,9 @@ select
   v.public_id as artifact_version_public_id, v.version, v.source_type, v.source_url, v.source_subpath,
   v.source_commit_sha, v.published_artifact_sha256, v.normalized_manifest_sha256,
   v.requested_capabilities_sha256, v.artifact_size_bytes, v.normalized_manifest,
-  v.runtime_policy, v.distribution_status, v.revocation_status, v.download_count, v.published_at
+  v.runtime_policy, v.install_policy, v.content_mode, v.execution_policy,
+  v.execution_profile_id, v.execution_profile_digest,
+  v.distribution_status, v.revocation_status, v.download_count, v.published_at
 from skill_square.collection_items ci
 join skill_square.skills s on s.id = ci.skill_id
 join skill_square.app_users u on u.id = s.publisher_id

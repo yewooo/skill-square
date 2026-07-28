@@ -12,7 +12,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -23,6 +23,7 @@ from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from backend.archive import (
     MAX_ARCHIVE_BYTES,
+    build_execution_profile,
     build_normalized_manifest,
     canonical_json_bytes,
     inspect_zip,
@@ -89,7 +90,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(
     title="Skill Square API",
-    version="0.18.1",
+    version="0.19.0",
     description="Open-source Agent Skill discovery, creation, submission, review and download API.",
     lifespan=lifespan,
 )
@@ -126,11 +127,37 @@ class RepositorySubmission(BaseModel):
     save_as_draft: bool = False
 
 
+class ScriptExecutionCapabilities(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    network_mode: Literal["none", "reviewed_providers"] = "none"
+    mcp_provider_ids: list[Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]{2,127}$")]] = Field(
+        default_factory=list,
+        max_length=16,
+    )
+    model_profile_ids: list[Annotated[str, Field(pattern=r"^[a-z0-9][a-z0-9._-]{2,127}$")]] = Field(
+        default_factory=list,
+        max_length=8,
+    )
+    subprocess_policy: Literal["none", "reviewed_entrypoint_only"] = "none"
+    max_cases: int = Field(default=10, ge=1, le=100)
+    max_model_calls: int = Field(default=80, ge=0, le=1000)
+    max_tool_calls_per_case: int = Field(default=20, ge=0, le=100)
+    max_wall_time_seconds: int = Field(default=300, ge=1, le=900)
+
+
 class ScriptRuntimeApproval(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     approved_entrypoint_ids: list[str] = Field(min_length=1, max_length=8)
+    runtime_image_id: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{2,127}$")
+    runtime_image_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    adapter_id: str = Field(pattern=r"^[a-z0-9][a-z0-9._-]{2,127}$")
+    adapter_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
     environment_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    input_schema: dict[str, Any] = Field(default_factory=dict)
+    output_schema: dict[str, Any] = Field(default_factory=dict)
+    capabilities: ScriptExecutionCapabilities = Field(default_factory=ScriptExecutionCapabilities)
 
 
 class ReviewRequest(BaseModel):
@@ -345,6 +372,8 @@ def _publish_submission_artifact(
     submission: dict,
     *,
     script_runtime_approval: dict | None = None,
+    reviewed_by_id: int | None = None,
+    reviewed_by_public_id: str | None = None,
     publication_tracker: dict[str, StoredObject] | None = None,
 ) -> dict:
     if submission["source_type"] == "repository" and (
@@ -396,13 +425,28 @@ def _publish_submission_artifact(
         ).fetchone()
 
     artifact_version_id = _market_public_id("sav")
+    execution_profile = None
+    execution_profile_digest = None
+    if script_runtime_approval is not None:
+        if reviewed_by_id is None or not reviewed_by_public_id:
+            raise HTTPException(status_code=422, detail="脚本运行授权缺少审核员身份")
+        execution_profile, execution_profile_digest = build_execution_profile(
+            inspected,
+            profile_id=_market_public_id("sep"),
+            artifact_version_id=artifact_version_id,
+            artifact_digest=source_digest,
+            reviewed_by=reviewed_by_public_id,
+            reviewed_at=datetime.now(UTC).isoformat(),
+            approval=script_runtime_approval,
+        )
     manifest = build_normalized_manifest(
         inspected,
         skill_id=skill_row["public_id"],
         artifact_version_id=artifact_version_id,
         version=submission["version"],
         license_name=submission["license"],
-        script_runtime_approval=script_runtime_approval,
+        execution_profile=execution_profile,
+        execution_profile_digest=execution_profile_digest,
     )
     manifest_digest = hashlib.sha256(canonical_json_bytes(manifest)).hexdigest()
     capabilities_digest = hashlib.sha256(canonical_json_bytes(manifest["requested_capabilities"])).hexdigest()
@@ -429,12 +473,15 @@ def _publish_submission_artifact(
           published_artifact_path, published_storage_provider, published_bucket, published_object_key,
           published_version_id, source_artifact_sha256,
           published_artifact_sha256, normalized_manifest_sha256, requested_capabilities_sha256,
-          artifact_size_bytes, normalized_manifest, runtime_policy
+          artifact_size_bytes, normalized_manifest, runtime_policy,
+          install_policy, content_mode, execution_policy,
+          execution_profile_id, execution_profile_digest
         ) values (
           %s, %s, %s, %s, %s, %s, %s, %s,
           %s, %s, %s, %s, %s,
           %s, %s, %s, %s, %s,
-          %s, %s, %s, %s, %s, %s::jsonb, %s
+          %s, %s, %s, %s, %s, %s::jsonb, %s,
+          %s, %s, %s, %s, %s
         )
         returning *
         """,
@@ -456,8 +503,36 @@ def _publish_submission_artifact(
             len(content),
             json.dumps(manifest, ensure_ascii=False),
             manifest["classification"]["runtime_policy"],
+            manifest["distribution_policy"]["install_policy"],
+            manifest["distribution_policy"]["content_mode"],
+            manifest["distribution_policy"]["execution_policy"],
+            manifest["distribution_policy"]["execution_profile_id"],
+            (
+                manifest["distribution_policy"]["execution_profile_digest"].removeprefix("sha256:")
+                if manifest["distribution_policy"]["execution_profile_digest"]
+                else None
+            ),
         ),
     ).fetchone()
+    if execution_profile is not None and execution_profile_digest is not None:
+        conn.execute(
+            """
+            insert into skill_square.skill_execution_profiles (
+              public_id, artifact_version_id, schema_version, approval_revision,
+              profile, profile_sha256, reviewed_by, reviewed_at
+            ) values (%s, %s, %s, %s, %s::jsonb, %s, %s, %s)
+            """,
+            (
+                execution_profile["profile_id"],
+                version_row["id"],
+                execution_profile["schema_version"],
+                execution_profile["approval_revision"],
+                json.dumps(execution_profile, ensure_ascii=False),
+                execution_profile_digest,
+                reviewed_by_id,
+                datetime.fromisoformat(execution_profile["reviewed_at"]),
+            ),
+        )
     bind_ready_object(
         conn,
         published_object,
@@ -469,13 +544,15 @@ def _publish_submission_artifact(
         cursor.executemany(
             """
             insert into skill_square.skill_files
-              (artifact_version_id, path, normalized_path, size_bytes, sha256, media_type, file_kind, is_executable)
-            values (%s, %s, %s, %s, %s, %s, %s, %s)
+              (artifact_version_id, path, normalized_path, size_bytes, sha256, media_type,
+               file_kind, file_role, is_executable)
+            values (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             """,
             [
                 (
                     version_row["id"], item["path"], item["normalized_path"], item["size_bytes"],
-                    item["sha256"], item["media_type"], item["file_kind"], item["is_executable"],
+                    item["sha256"], item["media_type"], item["file_kind"],
+                    item["file_role"], item["is_executable"],
                 )
                 for item in inspected["files"]
             ],
@@ -876,7 +953,7 @@ def _submission_detail(conn, public_id: str, submitter_id: int | None = None) ->
         return None
     files = conn.execute(
         """
-        select path, size_bytes, sha256, media_type, file_kind, is_executable
+        select path, size_bytes, sha256, media_type, file_kind, file_role, is_executable
         from skill_square.submission_files
         where submission_id = %s order by path
         """,
@@ -1478,13 +1555,15 @@ def submit_creator_project(
                     cursor.executemany(
                         """
                         insert into skill_square.submission_files
-                          (submission_id, path, size_bytes, sha256, media_type, file_kind, is_executable)
-                        values (%s, %s, %s, %s, %s, %s, %s)
+                          (submission_id, path, size_bytes, sha256, media_type,
+                           file_kind, file_role, is_executable)
+                        values (%s, %s, %s, %s, %s, %s, %s, %s)
                         """,
                         [
                             (
                                 submission["id"], item["path"], item["size_bytes"], item["sha256"],
-                                item["media_type"], item["file_kind"], item["is_executable"],
+                                item["media_type"], item["file_kind"], item["file_role"],
+                                item["is_executable"],
                             )
                             for item in inspected["files"]
                         ],
@@ -1657,10 +1736,18 @@ async def submit_zip(
                     cursor.executemany(
                         """
                         insert into skill_square.submission_files
-                          (submission_id, path, size_bytes, sha256, media_type, file_kind, is_executable)
-                        values (%s, %s, %s, %s, %s, %s, %s)
+                          (submission_id, path, size_bytes, sha256, media_type,
+                           file_kind, file_role, is_executable)
+                        values (%s, %s, %s, %s, %s, %s, %s, %s)
                         """,
-                        [(row["id"], f["path"], f["size_bytes"], f["sha256"], f["media_type"], f["file_kind"], f["is_executable"]) for f in inspected["files"]],
+                        [
+                            (
+                                row["id"], f["path"], f["size_bytes"], f["sha256"],
+                                f["media_type"], f["file_kind"], f["file_role"],
+                                f["is_executable"],
+                            )
+                            for f in inspected["files"]
+                        ],
                     )
                 _record_event(
                     conn,
@@ -2063,11 +2150,16 @@ async def replace_submission_archive(
                     cursor.executemany(
                         """
                         insert into skill_square.submission_files
-                          (submission_id, path, size_bytes, sha256, media_type, file_kind, is_executable)
-                        values (%s, %s, %s, %s, %s, %s, %s)
+                          (submission_id, path, size_bytes, sha256, media_type,
+                           file_kind, file_role, is_executable)
+                        values (%s, %s, %s, %s, %s, %s, %s, %s)
                         """,
                         [
-                            (row["id"], f["path"], f["size_bytes"], f["sha256"], f["media_type"], f["file_kind"], f["is_executable"])
+                            (
+                                row["id"], f["path"], f["size_bytes"], f["sha256"],
+                                f["media_type"], f["file_kind"], f["file_role"],
+                                f["is_executable"],
+                            )
                             for f in inspected["files"]
                         ],
                     )
@@ -2668,13 +2760,15 @@ def sync_repository_submission(
                     cursor.executemany(
                         """
                         insert into skill_square.submission_files
-                          (submission_id, path, size_bytes, sha256, media_type, file_kind, is_executable)
-                        values (%s, %s, %s, %s, %s, %s, %s)
+                          (submission_id, path, size_bytes, sha256, media_type,
+                           file_kind, file_role, is_executable)
+                        values (%s, %s, %s, %s, %s, %s, %s, %s)
                         """,
                         [
                             (
                                 row["id"], item["path"], item["size_bytes"], item["sha256"],
-                                item["media_type"], item["file_kind"], item["is_executable"],
+                                item["media_type"], item["file_kind"], item["file_role"],
+                                item["is_executable"],
                             )
                             for item in inspected["files"]
                         ],
@@ -2744,6 +2838,8 @@ def review_submission(public_id: str, payload: ReviewRequest, admin: Annotated[I
                         conn,
                         row,
                         script_runtime_approval=script_approval,
+                        reviewed_by_id=admin.id,
+                        reviewed_by_public_id=admin.public_id,
                         publication_tracker=publication_tracker,
                     )
                     if payload.decision == "approve"
@@ -2778,6 +2874,10 @@ def review_submission(public_id: str, payload: ReviewRequest, admin: Annotated[I
                         {
                             "artifact_version_id": artifact_version["public_id"],
                             "runtime_policy": artifact_version["runtime_policy"],
+                            "install_policy": artifact_version.get("install_policy", "install_allowed"),
+                            "content_mode": artifact_version.get("content_mode", "instruction_only"),
+                            "execution_policy": artifact_version.get("execution_policy", "not_applicable"),
+                            "execution_profile_id": artifact_version.get("execution_profile_id"),
                             "script_runtime_approval": bool(script_approval),
                         }
                         if artifact_version

@@ -1,3 +1,4 @@
+import ast
 import hashlib
 import json
 import mimetypes
@@ -26,6 +27,27 @@ MAX_COMPRESSION_RATIO = 100
 MAX_FRONTMATTER_BYTES = 64 * 1024
 SCRIPT_SUFFIXES = {".py", ".js", ".mjs", ".cjs", ".ts", ".sh", ".bash", ".zsh"}
 DEPENDENCY_FILES = {"requirements.txt", "package.json", "pyproject.toml", "poetry.lock", "package-lock.json"}
+TEST_DATA_SUFFIXES = {".xml", ".csv", ".jsonl"}
+ENTRYPOINT_NAME_HINTS = {
+    "main",
+    "cli",
+    "run",
+    "execute",
+    "evaluation",
+    "evaluate",
+    "generate",
+    "build",
+}
+FILE_ROLES = {
+    "instruction",
+    "reference",
+    "asset",
+    "dependency_manifest",
+    "test_data",
+    "helper_module",
+    "entrypoint_candidate",
+    "blocked_binary",
+}
 SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SCRIPT_ENTRYPOINT_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 SCRIPT_RUNTIME_SUFFIXES = {
@@ -33,7 +55,7 @@ SCRIPT_RUNTIME_SUFFIXES = {
     "python-3.12": {".py"},
     "node-22": {".js", ".mjs", ".cjs"},
 }
-SCRIPT_APPROVAL_REVISION = "script_review_v1"
+SCRIPT_APPROVAL_REVISION = "script_review_v2"
 DANGEROUS_COMMAND_PATTERNS = (
     re.compile(r"\brm\s+(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*)\b", re.IGNORECASE),
     re.compile(
@@ -93,15 +115,81 @@ def _file_kind(path: str) -> str:
     name = PurePosixPath(path).name.lower()
     if name == "skill.md":
         return "skill"
-    if "/scripts/" in f"/{lowered}" or PurePosixPath(path).suffix.lower() in SCRIPT_SUFFIXES:
+    if name in DEPENDENCY_FILES:
+        return "dependency"
+    if PurePosixPath(path).suffix.lower() in SCRIPT_SUFFIXES:
         return "script"
-    if "/references/" in f"/{lowered}":
+    if "/references/" in f"/{lowered}" or "/reference/" in f"/{lowered}":
         return "reference"
     if "/assets/" in f"/{lowered}":
         return "asset"
-    if name in DEPENDENCY_FILES:
-        return "dependency"
     return "other"
+
+
+def _python_entrypoint_candidate(body: bytes) -> bool:
+    try:
+        tree = ast.parse(body.decode("utf-8", errors="strict"))
+    except (SyntaxError, UnicodeDecodeError):
+        return False
+    has_main_function = any(
+        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and node.name in {"main", "run", "evaluate"}
+        for node in tree.body
+    )
+    has_main_guard = any(
+        isinstance(node, ast.If)
+        and isinstance(node.test, ast.Compare)
+        and isinstance(node.test.left, ast.Name)
+        and node.test.left.id == "__name__"
+        for node in tree.body
+    )
+    return has_main_function and has_main_guard
+
+
+def _file_role(path: str, body: bytes, file_kind: str) -> str:
+    pure = PurePosixPath(path)
+    lowered = path.casefold()
+    name = pure.name.casefold()
+    suffix = pure.suffix.casefold()
+    inside_scripts = "/scripts/" in f"/{lowered}"
+    if name == "skill.md":
+        return "instruction"
+    if name in DEPENDENCY_FILES:
+        return "dependency_manifest"
+    if inside_scripts and (
+        suffix in TEST_DATA_SUFFIXES
+        or name.startswith(("example_", "test_", "fixture_"))
+    ):
+        return "test_data"
+    if file_kind == "script":
+        stem = pure.stem.casefold().replace("_", "-")
+        if (
+            suffix == ".py"
+            and (_python_entrypoint_candidate(body) or stem in ENTRYPOINT_NAME_HINTS)
+        ):
+            return "entrypoint_candidate"
+        if stem in ENTRYPOINT_NAME_HINTS:
+            return "entrypoint_candidate"
+        return "helper_module"
+    if file_kind == "reference":
+        return "reference"
+    if file_kind == "asset":
+        return "asset"
+    if _media_type(path) == "application/octet-stream":
+        return "blocked_binary"
+    return "reference"
+
+
+def _candidate_id(path: str, used_ids: set[str]) -> str:
+    base = re.sub(r"[^a-z0-9]+", "-", PurePosixPath(path).stem.casefold()).strip("-")
+    base = base or "entrypoint"
+    candidate = base
+    index = 2
+    while candidate in used_ids:
+        candidate = f"{base}-{index}"
+        index += 1
+    used_ids.add(candidate)
+    return candidate
 
 
 def _media_type(path: str) -> str:
@@ -325,6 +413,7 @@ def inspect_zip(content: bytes) -> dict[str, Any]:
             path = normalized_by_info[id(info)]
             body = archive.read(info)
             kind = _file_kind(path)
+            role = _file_role(path, body, kind)
             files.append(
                 {
                     "path": path,
@@ -333,7 +422,8 @@ def inspect_zip(content: bytes) -> dict[str, Any]:
                     "sha256": hashlib.sha256(body).hexdigest(),
                     "media_type": _media_type(path),
                     "file_kind": kind,
-                    "is_executable": kind == "script",
+                    "file_role": role,
+                    "is_executable": role == "entrypoint_candidate",
                 }
             )
             if PurePosixPath(path).name.casefold() == "skill.md":
@@ -358,6 +448,52 @@ def inspect_zip(content: bytes) -> dict[str, Any]:
     metadata = _parse_frontmatter(skill_body)
 
     script_execution = _declared_script_execution(metadata, files, package_root)
+    declared_by_path = {
+        str(item["path"]): item
+        for item in script_execution.get("entrypoints", [])
+        if isinstance(item, dict)
+    }
+    for item in files:
+        if item["path"] in declared_by_path:
+            item["file_role"] = "entrypoint_candidate"
+            item["is_executable"] = True
+    used_candidate_ids = {
+        str(item.get("id") or "")
+        for item in script_execution.get("entrypoints", [])
+        if isinstance(item, dict)
+    }
+    execution_candidates = list(script_execution.get("entrypoints", []))
+    declared_paths = {str(item.get("path") or "") for item in execution_candidates}
+    for item in files:
+        if item["file_role"] != "entrypoint_candidate" or item["path"] in declared_paths:
+            continue
+        suffix = PurePosixPath(item["path"]).suffix.casefold()
+        runtime = next(
+            (
+                runtime_name
+                for runtime_name, suffixes in SCRIPT_RUNTIME_SUFFIXES.items()
+                if suffix in suffixes
+            ),
+            "",
+        )
+        if not runtime:
+            item["file_role"] = "helper_module"
+            item["is_executable"] = False
+            continue
+        execution_candidates.append(
+            {
+                "id": _candidate_id(item["path"], used_candidate_ids),
+                "path": item["path"],
+                "runtime": runtime,
+                "description": f"扫描发现的候选入口：{PurePosixPath(item['path']).name}",
+                "file_sha256": item["sha256"],
+                "discovery_source": "static_analysis",
+            }
+        )
+    script_execution = {
+        **script_execution,
+        "entrypoints": execution_candidates,
+    }
     combined_scripts = "\n".join(script_bodies).lower()
     network_access = any(token in combined_scripts for token in ("requests.", "httpx.", "urllib", "fetch(", "axios"))
     shell_access = any(token in combined_scripts for token in ("subprocess", "os.system", "shell=true", "child_process"))
@@ -366,16 +502,33 @@ def inspect_zip(content: bytes) -> dict[str, Any]:
         len(pattern.findall(combined_scripts))
         for pattern in DANGEROUS_COMMAND_PATTERNS
     )
-    counts = {kind: sum(1 for item in files if item["file_kind"] == kind) for kind in ("script", "reference", "asset")}
+    counts = {
+        "script": sum(
+            1
+            for item in files
+            if item["file_role"] in {"entrypoint_candidate", "helper_module"}
+        ),
+        "reference": sum(1 for item in files if item["file_role"] == "reference"),
+        "asset": sum(1 for item in files if item["file_role"] == "asset"),
+    }
     if counts["script"]:
         skill_type = "scripted"
         runtime_policy = "script_execution_blocked"
+        install_policy = "install_allowed"
+        content_mode = "resources_with_scripts"
+        execution_policy = "review_required"
     elif counts["reference"] or counts["asset"]:
         skill_type = "resource_enhanced"
         runtime_policy = "resources_read_only_allowed"
+        install_policy = "install_allowed"
+        content_mode = "resources_read_only"
+        execution_policy = "not_applicable"
     else:
         skill_type = "instruction_only"
         runtime_policy = "instruction_only_allowed"
+        install_policy = "install_allowed"
+        content_mode = "instruction_only"
+        execution_policy = "not_applicable"
     raw_hints, normalized_hints = _tool_hints(metadata)
     requested_capabilities = {
         "direct_network_egress": network_access or bool(script_execution.get("network_requested")),
@@ -392,6 +545,9 @@ def inspect_zip(content: bytes) -> dict[str, Any]:
         "declared_tool_hints": normalized_hints,
         "requested_capabilities": requested_capabilities,
         "runtime_policy": runtime_policy,
+        "install_policy": install_policy,
+        "content_mode": content_mode,
+        "execution_policy": execution_policy,
         "skill_type": skill_type,
         "script_execution": script_execution,
         "scan_summary": {
@@ -407,7 +563,11 @@ def inspect_zip(content: bytes) -> dict[str, Any]:
             "env_vars": 1 if env_access else 0,
             "dangerous_commands": dangerous_commands,
             "dependencies": dependencies[:30],
-            "script_entrypoints": script_execution.get("entrypoints", []),
+            "script_entrypoints": execution_candidates,
+            "file_roles": {
+                role: sum(1 for item in files if item["file_role"] == role)
+                for role in sorted(FILE_ROLES)
+            },
             "script_network_requested": bool(script_execution.get("network_requested")),
             "script_secret_names": list(script_execution.get("secret_names") or []),
         },
@@ -415,44 +575,199 @@ def inspect_zip(content: bytes) -> dict[str, Any]:
     }
 
 
+def build_execution_profile(
+    inspected: dict[str, Any],
+    *,
+    profile_id: str,
+    artifact_version_id: str,
+    artifact_digest: str,
+    reviewed_by: str,
+    reviewed_at: str,
+    approval: dict[str, Any],
+) -> tuple[dict[str, Any], str]:
+    if inspected["skill_type"] != "scripted":
+        raise _archive_error("只有包含脚本的 Skill 可以创建执行审批配置", 422)
+    if not re.fullmatch(r"sep_[A-Za-z0-9_-]{8,80}", profile_id):
+        raise _archive_error("执行审批配置 ID 格式无效", 422)
+    if not re.fullmatch(r"sav_[A-Za-z0-9_-]{8,80}", artifact_version_id):
+        raise _archive_error("Artifact 版本 ID 格式无效", 422)
+    if not re.fullmatch(r"[0-9a-f]{64}", artifact_digest):
+        raise _archive_error("Artifact 摘要格式无效", 422)
+    approved_ids = list(approval.get("approved_entrypoint_ids") or [])
+    candidates = {
+        str(item.get("id") or ""): item
+        for item in inspected.get("script_execution", {}).get("entrypoints", [])
+        if isinstance(item, dict)
+    }
+    if not approved_ids or len(set(approved_ids)) != len(approved_ids):
+        raise _archive_error("脚本批准必须选择至少一个且不重复的固定入口", 422)
+    if any(item not in candidates for item in approved_ids):
+        raise _archive_error("脚本批准包含未发现的入口", 422)
+
+    runtime_image_id = str(approval.get("runtime_image_id") or "")
+    adapter_id = str(approval.get("adapter_id") or "")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{2,127}", runtime_image_id):
+        raise _archive_error("运行镜像 ID 格式无效", 422)
+    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{2,127}", adapter_id):
+        raise _archive_error("平台 Adapter ID 格式无效", 422)
+    digest_fields = {
+        "runtime_image_digest": str(approval.get("runtime_image_digest") or ""),
+        "adapter_digest": str(approval.get("adapter_digest") or ""),
+        "environment_digest": str(approval.get("environment_digest") or ""),
+    }
+    if any(not re.fullmatch(r"sha256:[0-9a-f]{64}", value) for value in digest_fields.values()):
+        raise _archive_error("运行镜像、Adapter 和环境必须绑定有效 SHA-256 摘要", 422)
+
+    input_schema = approval.get("input_schema") or {}
+    output_schema = approval.get("output_schema") or {}
+    if not isinstance(input_schema, dict) or not isinstance(output_schema, dict):
+        raise _archive_error("脚本输入输出 Schema 必须是 JSON 对象", 422)
+    if len(canonical_json_bytes({"input": input_schema, "output": output_schema})) > 64 * 1024:
+        raise _archive_error("脚本输入输出 Schema 总大小不能超过 64 KiB", 422)
+
+    capabilities = approval.get("capabilities") or {}
+    if not isinstance(capabilities, dict):
+        raise _archive_error("脚本执行能力配置必须是对象", 422)
+    allowed_capability_fields = {
+        "network_mode",
+        "mcp_provider_ids",
+        "model_profile_ids",
+        "subprocess_policy",
+        "max_cases",
+        "max_model_calls",
+        "max_tool_calls_per_case",
+        "max_wall_time_seconds",
+    }
+    unknown_capabilities = set(capabilities) - allowed_capability_fields
+    if unknown_capabilities:
+        raise _archive_error(
+            f"脚本执行能力包含未知字段：{', '.join(sorted(unknown_capabilities))}",
+            422,
+        )
+    network_mode = str(capabilities.get("network_mode") or "none")
+    subprocess_policy = str(capabilities.get("subprocess_policy") or "none")
+    provider_ids = list(capabilities.get("mcp_provider_ids") or [])
+    model_profile_ids = list(capabilities.get("model_profile_ids") or [])
+    capability_id_pattern = re.compile(r"[a-z0-9][a-z0-9._-]{2,127}")
+    if (
+        len(provider_ids) > 16
+        or len(model_profile_ids) > 8
+        or any(not isinstance(value, str) or not capability_id_pattern.fullmatch(value) for value in provider_ids + model_profile_ids)
+    ):
+        raise _archive_error("MCP Provider 或模型配置 ID 无效", 422)
+    if network_mode not in {"none", "reviewed_providers"}:
+        raise _archive_error("网络能力只能是 none 或 reviewed_providers", 422)
+    if subprocess_policy not in {"none", "reviewed_entrypoint_only"}:
+        raise _archive_error("子进程能力只能是 none 或 reviewed_entrypoint_only", 422)
+    if network_mode == "reviewed_providers" and not provider_ids and not model_profile_ids:
+        raise _archive_error("受控网络能力必须至少绑定一个 MCP Provider 或模型配置", 422)
+    if inspected["requested_capabilities"].get("direct_network_egress") and network_mode == "none":
+        raise _archive_error("该入口需要网络能力，请绑定受审核 Provider 或保持脚本待审核", 422)
+    if inspected["requested_capabilities"].get("shell_execution") and subprocess_policy == "none":
+        raise _archive_error("该入口需要受控子进程能力，请绑定 reviewed_entrypoint_only 或保持脚本待审核", 422)
+    if inspected["requested_capabilities"].get("secret_names"):
+        raise _archive_error("平台不批准把长期 Secret 直接交给 Skill", 422)
+
+    numeric_capabilities = {
+        "max_cases": int(capabilities.get("max_cases", 10)),
+        "max_model_calls": int(capabilities.get("max_model_calls", 80)),
+        "max_tool_calls_per_case": int(capabilities.get("max_tool_calls_per_case", 20)),
+        "max_wall_time_seconds": int(capabilities.get("max_wall_time_seconds", 300)),
+    }
+    numeric_limits = {
+        "max_cases": (1, 100),
+        "max_model_calls": (0, 1000),
+        "max_tool_calls_per_case": (0, 100),
+        "max_wall_time_seconds": (1, 900),
+    }
+    if any(
+        not minimum <= numeric_capabilities[name] <= maximum
+        for name, (minimum, maximum) in numeric_limits.items()
+    ):
+        raise _archive_error("脚本执行预算超出平台允许范围", 422)
+    normalized_capabilities = {
+        "network_mode": network_mode,
+        "mcp_provider_ids": provider_ids,
+        "model_profile_ids": model_profile_ids,
+        "subprocess_policy": subprocess_policy,
+        **numeric_capabilities,
+    }
+    entrypoints = [
+        {
+            "id": candidates[item]["id"],
+            "source_path": candidates[item]["path"],
+            "source_sha256": candidates[item]["file_sha256"],
+            "language_runtime": candidates[item]["runtime"],
+            "adapter": {
+                "id": adapter_id,
+                "digest": digest_fields["adapter_digest"],
+            },
+            "input_schema": input_schema,
+            "output_schema": output_schema,
+        }
+        for item in approved_ids
+    ]
+    profile = {
+        "schema_version": "skill_execution_profile.v2",
+        "profile_id": profile_id,
+        "artifact_version_id": artifact_version_id,
+        "artifact_digest": f"sha256:{artifact_digest}",
+        "approval_revision": SCRIPT_APPROVAL_REVISION,
+        "entrypoints": entrypoints,
+        "runtime_image": {
+            "id": runtime_image_id,
+            "digest": digest_fields["runtime_image_digest"],
+        },
+        "environment_digest": digest_fields["environment_digest"],
+        "capabilities": normalized_capabilities,
+        "reviewed_at": reviewed_at,
+        "reviewed_by": reviewed_by,
+    }
+    profile_digest = hashlib.sha256(canonical_json_bytes(profile)).hexdigest()
+    return profile, profile_digest
+
+
 def build_normalized_manifest(
     inspected: dict[str, Any], *, skill_id: str, artifact_version_id: str, version: str, license_name: str,
-    script_runtime_approval: dict[str, Any] | None = None,
+    execution_profile: dict[str, Any] | None = None,
+    execution_profile_digest: str | None = None,
 ) -> dict[str, Any]:
     metadata = inspected["metadata"]
     dependencies = inspected["scan_summary"].get("dependencies", [])
     runtime_policy = inspected["runtime_policy"]
+    install_policy = inspected["install_policy"]
+    content_mode = inspected["content_mode"]
+    execution_policy = inspected["execution_policy"]
     script_execution = dict(inspected.get("script_execution") or {})
-    if inspected["skill_type"] == "scripted" and script_runtime_approval:
-        approved_ids = list(script_runtime_approval.get("approved_entrypoint_ids") or [])
-        declared_by_id = {
-            str(item.get("id") or ""): item
-            for item in script_execution.get("entrypoints", [])
-            if isinstance(item, dict)
-        }
-        if not approved_ids or len(set(approved_ids)) != len(approved_ids):
-            raise _archive_error("脚本批准必须选择至少一个且不重复的固定入口", 422)
-        if any(item not in declared_by_id for item in approved_ids):
-            raise _archive_error("脚本批准包含未声明的入口", 422)
-        environment_digest = str(script_runtime_approval.get("environment_digest") or "")
-        if not re.fullmatch(r"sha256:[0-9a-f]{64}", environment_digest):
-            raise _archive_error("脚本批准必须绑定有效 environment_digest", 422)
-        capabilities = inspected["requested_capabilities"]
-        if (
-            capabilities.get("direct_network_egress")
-            or capabilities.get("shell_execution")
-            or capabilities.get("secret_names")
-        ):
-            raise _archive_error("v1 只允许无网络、无子进程、无 Secret 的脚本入口", 422)
+    if inspected["skill_type"] == "scripted" and execution_profile:
+        if not execution_profile_digest or not re.fullmatch(r"[0-9a-f]{64}", execution_profile_digest):
+            raise _archive_error("执行审批配置缺少有效摘要", 422)
+        if execution_profile.get("artifact_version_id") != artifact_version_id:
+            raise _archive_error("执行审批配置与 Artifact 版本不一致", 422)
         runtime_policy = "sandboxed_script_allowed"
+        execution_policy = "sandboxed_allowed"
+        approved_entrypoints = [
+            {
+                "id": item["id"],
+                "path": item["source_path"],
+                "runtime": item["language_runtime"],
+                "file_sha256": item["source_sha256"],
+                "adapter_id": item["adapter"]["id"],
+                "adapter_digest": item["adapter"]["digest"],
+            }
+            for item in execution_profile["entrypoints"]
+        ]
         script_execution = {
             **script_execution,
-            "approved_entrypoints": [declared_by_id[item] for item in approved_ids],
-            "environment_digest": environment_digest,
+            "approved_entrypoints": approved_entrypoints,
+            "environment_digest": execution_profile["environment_digest"],
+            "runtime_image": execution_profile["runtime_image"],
+            "execution_profile_id": execution_profile["profile_id"],
+            "execution_profile_digest": f"sha256:{execution_profile_digest}",
             "approval_revision": SCRIPT_APPROVAL_REVISION,
         }
     return {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "skill_id": skill_id,
         "artifact_version_id": artifact_version_id,
         "version": version,
@@ -473,6 +788,20 @@ def build_normalized_manifest(
             "dependencies": dependencies,
             "contains_binaries": any(item["media_type"] == "application/octet-stream" for item in inspected["files"]),
             "runtime_policy": runtime_policy,
+            "install_policy": install_policy,
+            "content_mode": content_mode,
+            "execution_policy": execution_policy,
+        },
+        "distribution_policy": {
+            "install_policy": install_policy,
+            "content_mode": content_mode,
+            "execution_policy": execution_policy,
+            "execution_profile_id": execution_profile["profile_id"] if execution_profile else None,
+            "execution_profile_digest": (
+                f"sha256:{execution_profile_digest}"
+                if execution_profile_digest
+                else None
+            ),
         },
         "requested_capabilities": inspected["requested_capabilities"],
         "script_execution": script_execution,
@@ -482,6 +811,7 @@ def build_normalized_manifest(
             "script_count": inspected["scan_summary"]["script_count"],
             "reference_count": inspected["scan_summary"]["reference_count"],
             "asset_count": inspected["scan_summary"]["asset_count"],
+            "file_roles": inspected["scan_summary"]["file_roles"],
         },
     }
 

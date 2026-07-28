@@ -5,7 +5,12 @@ from zipfile import ZIP_DEFLATED, ZipFile
 
 from fastapi import HTTPException
 
-from backend.archive import build_normalized_manifest, canonical_json_bytes, inspect_zip
+from backend.archive import (
+    build_execution_profile,
+    build_normalized_manifest,
+    canonical_json_bytes,
+    inspect_zip,
+)
 
 
 SKILL_MD = b"""---
@@ -122,33 +127,63 @@ class ArchiveInspectionTests(unittest.TestCase):
             manifest["classification"]["runtime_policy"],
             "script_execution_blocked",
         )
+        self.assertEqual(manifest["classification"]["install_policy"], "install_allowed")
+        self.assertEqual(manifest["classification"]["execution_policy"], "review_required")
 
     def test_script_admin_approval_freezes_entrypoint_and_environment(self) -> None:
         inspected = inspect_zip(
             make_zip({"SKILL.md": SCRIPT_SKILL_MD, "scripts/main.py": b"print('ok')\n"})
         )
-        environment_digest = f"sha256:{'a' * 64}"
+        artifact_digest = inspected["artifact_sha256"]
+        approval = {
+            "approved_entrypoint_ids": ["generate-report"],
+            "runtime_image_id": "agent-studio-report-runtime",
+            "runtime_image_digest": f"sha256:{'a' * 64}",
+            "adapter_id": "report-builder-v1",
+            "adapter_digest": f"sha256:{'b' * 64}",
+            "environment_digest": f"sha256:{'c' * 64}",
+            "input_schema": {"type": "object"},
+            "output_schema": {"type": "object"},
+            "capabilities": {
+                "network_mode": "none",
+                "subprocess_policy": "none",
+                "max_cases": 10,
+                "max_model_calls": 0,
+                "max_tool_calls_per_case": 0,
+                "max_wall_time_seconds": 120,
+            },
+        }
+        profile, profile_digest = build_execution_profile(
+            inspected,
+            profile_id="sep_12345678",
+            artifact_version_id="sav_12345678",
+            artifact_digest=artifact_digest,
+            reviewed_by="usr_admin",
+            reviewed_at="2026-07-28T12:00:00+00:00",
+            approval=approval,
+        )
         manifest = build_normalized_manifest(
             inspected,
             skill_id="sk_script",
-            artifact_version_id="sav_script",
+            artifact_version_id="sav_12345678",
             version="1.0.0",
             license_name="MIT",
-            script_runtime_approval={
-                "approved_entrypoint_ids": ["generate-report"],
-                "environment_digest": environment_digest,
-            },
+            execution_profile=profile,
+            execution_profile_digest=profile_digest,
         )
         self.assertEqual(
             manifest["classification"]["runtime_policy"],
             "sandboxed_script_allowed",
         )
+        self.assertEqual(manifest["classification"]["install_policy"], "install_allowed")
+        self.assertEqual(manifest["classification"]["execution_policy"], "sandboxed_allowed")
         execution = manifest["script_execution"]
-        self.assertEqual(execution["environment_digest"], environment_digest)
-        self.assertEqual(execution["approval_revision"], "script_review_v1")
+        self.assertEqual(execution["environment_digest"], approval["environment_digest"])
+        self.assertEqual(execution["approval_revision"], "script_review_v2")
         self.assertEqual(execution["approved_entrypoints"][0]["id"], "generate-report")
+        self.assertEqual(execution["execution_profile_digest"], f"sha256:{profile_digest}")
 
-    def test_script_approval_rejects_detected_network_or_subprocess(self) -> None:
+    def test_script_approval_requires_controlled_subprocess_policy(self) -> None:
         inspected = inspect_zip(
             make_zip(
                 {
@@ -158,18 +193,55 @@ class ArchiveInspectionTests(unittest.TestCase):
             )
         )
         with self.assertRaises(HTTPException) as context:
-            build_normalized_manifest(
+            build_execution_profile(
                 inspected,
-                skill_id="sk_script",
-                artifact_version_id="sav_script",
-                version="1.0.0",
-                license_name="MIT",
-                script_runtime_approval={
+                profile_id="sep_12345678",
+                artifact_version_id="sav_12345678",
+                artifact_digest=inspected["artifact_sha256"],
+                reviewed_by="usr_admin",
+                reviewed_at="2026-07-28T12:00:00+00:00",
+                approval={
                     "approved_entrypoint_ids": ["generate-report"],
-                    "environment_digest": f"sha256:{'b' * 64}",
+                    "runtime_image_id": "agent-studio-report-runtime",
+                    "runtime_image_digest": f"sha256:{'a' * 64}",
+                    "adapter_id": "report-builder-v1",
+                    "adapter_digest": f"sha256:{'b' * 64}",
+                    "environment_digest": f"sha256:{'c' * 64}",
+                    "capabilities": {"subprocess_policy": "none"},
                 },
             )
-        self.assertIn("无子进程", context.exception.detail)
+        self.assertIn("受控子进程", context.exception.detail)
+
+    def test_mcp_builder_files_are_classified_by_role(self) -> None:
+        mcp_skill = b"""---
+name: mcp-builder
+description: Evaluate a registered MCP provider in a governed sandbox.
+license: MIT
+---
+
+# MCP builder
+"""
+        inspected = inspect_zip(make_zip({
+            "SKILL.md": mcp_skill,
+            "scripts/evaluation.py": b"def main():\n    return 0\n\nif __name__ == '__main__':\n    main()\n",
+            "scripts/connections.py": b"def connect():\n    return None\n",
+            "scripts/requirements.txt": b"anthropic==0.60.0\nmcp==1.12.0\n",
+            "scripts/example_evaluation.xml": b"<evaluation />\n",
+            "references/method.md": b"# Evaluation method\n",
+        }))
+        roles = {item["path"]: item["file_role"] for item in inspected["files"]}
+        self.assertEqual(roles["scripts/evaluation.py"], "entrypoint_candidate")
+        self.assertEqual(roles["scripts/connections.py"], "helper_module")
+        self.assertEqual(roles["scripts/requirements.txt"], "dependency_manifest")
+        self.assertEqual(roles["scripts/example_evaluation.xml"], "test_data")
+        self.assertEqual(roles["references/method.md"], "reference")
+        self.assertEqual(inspected["install_policy"], "install_allowed")
+        self.assertEqual(inspected["content_mode"], "resources_with_scripts")
+        self.assertEqual(inspected["execution_policy"], "review_required")
+        self.assertEqual(
+            [item["path"] for item in inspected["scan_summary"]["script_entrypoints"]],
+            ["scripts/evaluation.py"],
+        )
 
 
 if __name__ == "__main__":

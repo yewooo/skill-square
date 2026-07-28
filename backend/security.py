@@ -192,9 +192,9 @@ def evaluate_structural_security(inspected: dict[str, Any]) -> SecurityEvaluatio
                 "artifact.contains-script",
                 "low",
                 "executable_content",
-                "制品包含可执行脚本",
-                evidence_redacted=f"共 {script_count} 个脚本文件；扫描阶段未执行任何脚本。",
-                remediation="人工审核固定入口点；未获得专项授权时保持 script_execution_blocked。",
+                "制品包含脚本代码",
+                evidence_redacted=f"共 {script_count} 个入口候选或辅助模块；扫描阶段未执行任何脚本。",
+                remediation="内容可以安装；只有冻结执行配置中的固定入口才能获得 OpenSandbox 运行授权。",
             )
         )
 
@@ -263,6 +263,9 @@ def evaluate_structural_security(inspected: dict[str, Any]) -> SecurityEvaluatio
             for severity in ("critical", "high", "medium", "low", "info")
         },
         "runtime_policy": inspected.get("runtime_policy"),
+        "install_policy": inspected.get("install_policy"),
+        "content_mode": inspected.get("content_mode"),
+        "execution_policy": inspected.get("execution_policy"),
         "skill_type": inspected.get("skill_type"),
     }
     return SecurityEvaluation(verdict, risk_level, scanner_status, findings, summary)

@@ -198,6 +198,8 @@ def _load_skill_detail(conn, id_or_slug: str) -> dict | None:
         """
         select public_id, version, published_artifact_sha256, normalized_manifest_sha256,
                requested_capabilities_sha256, artifact_size_bytes, runtime_policy,
+               install_policy, content_mode, execution_policy,
+               execution_profile_id, execution_profile_digest,
                distribution_status, revocation_status, download_count, published_at
         from skill_square.skill_artifact_versions
         where skill_id = (select id from skill_square.skills where public_id = %s)
@@ -208,7 +210,8 @@ def _load_skill_detail(conn, id_or_slug: str) -> dict | None:
     current_version_id = skill["latest_version"]["artifact_version_id"]
     files = conn.execute(
         """
-        select f.path, f.size_bytes, f.sha256, f.media_type, f.file_kind, f.is_executable
+        select f.path, f.size_bytes, f.sha256, f.media_type, f.file_kind,
+               f.file_role, f.is_executable
         from skill_square.skill_files f
         join skill_square.skill_artifact_versions v on v.id = f.artifact_version_id
         where v.public_id = %s order by f.path
@@ -241,6 +244,15 @@ def _load_skill_detail(conn, id_or_slug: str) -> dict | None:
             "requested_capabilities_digest": _digest_label(row["requested_capabilities_sha256"]),
             "artifact_size_bytes": row["artifact_size_bytes"],
             "runtime_policy": row["runtime_policy"],
+            "install_policy": row["install_policy"],
+            "content_mode": row["content_mode"],
+            "execution_policy": row["execution_policy"],
+            "execution_profile_id": row["execution_profile_id"],
+            "execution_profile_digest": (
+                _digest_label(row["execution_profile_digest"])
+                if row["execution_profile_digest"]
+                else None
+            ),
             "distribution_status": row["distribution_status"],
             "revocation_status": row["revocation_status"],
             "download_count": row["download_count"],
@@ -275,7 +287,11 @@ def get_public_artifact_version(artifact_version_id: str) -> dict:
         if not row:
             raise HTTPException(status_code=404, detail="Skill 版本不存在或不可下载")
         files = conn.execute(
-            "select path, size_bytes, sha256, media_type, file_kind, is_executable from skill_square.skill_files where artifact_version_id = %s order by path",
+            """
+            select path, size_bytes, sha256, media_type, file_kind, file_role, is_executable
+            from skill_square.skill_files
+            where artifact_version_id = %s order by path
+            """,
             (row["id"],),
         ).fetchall()
         security_report = load_security_report(
@@ -293,6 +309,15 @@ def get_public_artifact_version(artifact_version_id: str) -> dict:
         "requested_capabilities_digest": _digest_label(row["requested_capabilities_sha256"]),
         "artifact_size_bytes": row["artifact_size_bytes"],
         "runtime_policy": row["runtime_policy"],
+        "install_policy": row["install_policy"],
+        "content_mode": row["content_mode"],
+        "execution_policy": row["execution_policy"],
+        "execution_profile_id": row["execution_profile_id"],
+        "execution_profile_digest": (
+            _digest_label(row["execution_profile_digest"])
+            if row["execution_profile_digest"]
+            else None
+        ),
         "normalized_manifest": row["normalized_manifest"],
         "files": [dict(item) | {"digest": _digest_label(item["sha256"])} for item in files],
         "published_at": row["published_at"],
@@ -348,7 +373,7 @@ def preview_public_artifact_file(artifact_version_id: str, file_path: str) -> di
             select v.published_artifact_path, v.published_storage_provider, v.published_bucket,
                    v.published_object_key, v.published_version_id, v.published_artifact_sha256,
                    v.artifact_size_bytes,
-                   f.path, f.size_bytes, f.media_type, f.file_kind, f.sha256
+                   f.path, f.size_bytes, f.media_type, f.file_kind, f.file_role, f.sha256
             from skill_square.skill_artifact_versions v
             join skill_square.skill_files f on f.artifact_version_id = v.id
             where v.public_id = %s
@@ -382,6 +407,9 @@ def preview_public_artifact_file(artifact_version_id: str, file_path: str) -> di
         "path": normalized_path,
         "media_type": media_type,
         "file_kind": row["file_kind"],
+        "file_role": dict(row).get("file_role") or (
+            "instruction" if row["file_kind"] == "skill" else "reference"
+        ),
         "size_bytes": len(content),
         "digest": _digest_label(row["sha256"]),
         "content": content.decode("utf-8-sig", errors="replace"),

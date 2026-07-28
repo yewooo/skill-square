@@ -43,3 +43,32 @@ export function policyLabel(policy) {
     artifact_blocked: '制品已阻止',
   }[policy] || '等待策略判定'
 }
+
+export function installPolicyLabel(policy) {
+  return {
+    install_allowed: '可以安装',
+    install_blocked: '禁止安装',
+  }[policy] || '等待安装策略'
+}
+
+export function executionPolicyLabel(policy) {
+  return {
+    not_applicable: '不包含可执行入口',
+    blocked: '脚本禁止执行',
+    review_required: 'Python 待审核',
+    sandboxed_allowed: '固定入口可在 OpenSandbox 运行',
+  }[policy] || '等待执行策略'
+}
+
+export function fileRoleLabel(role) {
+  return {
+    instruction: 'Skill 说明',
+    reference: '参考资料',
+    asset: '资源文件',
+    dependency_manifest: '依赖清单',
+    test_data: '测试数据',
+    helper_module: '辅助模块',
+    entrypoint_candidate: '入口候选',
+    blocked_binary: '阻断二进制',
+  }[role] || '其他文件'
+}

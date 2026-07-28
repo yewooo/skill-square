@@ -284,7 +284,10 @@ def _artifact_query(where: str) -> str:
         select v.id as artifact_db_id, v.public_id as artifact_version_public_id,
                v.version, v.published_artifact_sha256, v.normalized_manifest_sha256,
                v.requested_capabilities_sha256, v.artifact_size_bytes,
-               v.normalized_manifest, v.runtime_policy, v.distribution_status,
+               v.normalized_manifest, v.runtime_policy,
+               v.install_policy, v.content_mode, v.execution_policy,
+               v.execution_profile_id, v.execution_profile_digest,
+               v.distribution_status,
                v.revocation_status, v.published_artifact_path,
                s.public_id as skill_public_id, s.slug, s.display_name, s.license,
                u.display_name as publisher_name
@@ -300,11 +303,7 @@ def _assert_installable(row) -> None:
         raise IntegrationProblem(404, "artifact_version_not_found", "Skill 版本不存在")
     if row["distribution_status"] != "published" or row["revocation_status"] != "active":
         raise IntegrationProblem(410, "artifact_revoked", "Skill 版本已下架或安全撤销")
-    if row["runtime_policy"] not in {
-        "instruction_only_allowed",
-        "resources_read_only_allowed",
-        "sandboxed_script_allowed",
-    }:
+    if row["install_policy"] != "install_allowed":
         raise IntegrationProblem(403, "artifact_not_installable", "当前版本不允许 v1 安装")
 
 
@@ -509,19 +508,138 @@ def require_machine_scopes(*required: str) -> Callable:
     return dependency
 
 
-def _frozen_payload(row) -> dict:
+def _profile_document(value: Any) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError as exc:
+            raise IntegrationProblem(
+                409,
+                "install_intent_changed",
+                "Execution Profile 不是有效 JSON",
+            ) from exc
+    if not isinstance(value, dict):
+        raise IntegrationProblem(409, "install_intent_changed", "Execution Profile 格式无效")
+    return value
+
+
+def _validate_profile_document(
+    profile: dict[str, Any] | None,
+    *,
+    execution_policy: str,
+    profile_id: str | None,
+    profile_digest: str | None,
+    artifact_version_id: str,
+    artifact_digest: str,
+) -> dict[str, Any] | None:
+    if execution_policy != "sandboxed_allowed":
+        if profile is not None or profile_id is not None or profile_digest is not None:
+            raise IntegrationProblem(
+                409,
+                "install_intent_changed",
+                "非执行版本意外携带 Execution Profile",
+            )
+        return None
+    if not profile or not profile_id or not profile_digest:
+        raise IntegrationProblem(
+            409,
+            "install_intent_changed",
+            "已批准脚本缺少完整 Execution Profile",
+        )
+    digest_value = profile_digest.removeprefix("sha256:")
+    if not re.fullmatch(r"[0-9a-f]{64}", digest_value):
+        raise IntegrationProblem(409, "install_intent_changed", "Execution Profile 摘要格式无效")
+    calculated_digest = hashlib.sha256(canonical_json_bytes(profile)).hexdigest()
+    if not hmac.compare_digest(calculated_digest, digest_value):
+        raise IntegrationProblem(409, "install_intent_changed", "Execution Profile 摘要校验失败")
+    if (
+        profile.get("schema_version") != "skill_execution_profile.v2"
+        or profile.get("profile_id") != profile_id
+        or profile.get("artifact_version_id") != artifact_version_id
+        or profile.get("artifact_digest") != artifact_digest
+        or not isinstance(profile.get("entrypoints"), list)
+        or not profile["entrypoints"]
+        or not isinstance(profile.get("runtime_image"), dict)
+        or not isinstance(profile.get("capabilities"), dict)
+    ):
+        raise IntegrationProblem(409, "install_intent_changed", "Execution Profile 绑定或结构校验失败")
+    for entrypoint in profile["entrypoints"]:
+        if (
+            not isinstance(entrypoint, dict)
+            or not entrypoint.get("id")
+            or not entrypoint.get("source_path")
+            or not re.fullmatch(r"[0-9a-f]{64}", str(entrypoint.get("source_sha256") or ""))
+            or not entrypoint.get("language_runtime")
+            or not isinstance(entrypoint.get("adapter"), dict)
+            or not _DIGEST_RE.fullmatch(str(entrypoint["adapter"].get("digest") or ""))
+            or not isinstance(entrypoint.get("input_schema"), dict)
+            or not isinstance(entrypoint.get("output_schema"), dict)
+        ):
+            raise IntegrationProblem(409, "install_intent_changed", "Execution Profile 入口定义无效")
+    if (
+        not profile["runtime_image"].get("id")
+        or not _DIGEST_RE.fullmatch(str(profile["runtime_image"].get("digest") or ""))
+        or not _DIGEST_RE.fullmatch(str(profile.get("environment_digest") or ""))
+    ):
+        raise IntegrationProblem(409, "install_intent_changed", "Execution Profile 运行环境无效")
+    return profile
+
+
+def _validated_execution_profile(row) -> dict[str, Any] | None:
+    profile = _profile_document(row.get("execution_profile"))
+    profile_digest = (
+        _digest_label(row["execution_profile_digest"])
+        if row.get("execution_profile_digest")
+        else None
+    )
+    row_digest = row.get("execution_profile_row_digest")
+    if row_digest and profile_digest != _digest_label(row_digest):
+        raise IntegrationProblem(409, "install_intent_changed", "Execution Profile 索引摘要不一致")
+    if row.get("execution_profile_status") not in {None, "active"}:
+        raise IntegrationProblem(410, "artifact_revoked", "Execution Profile 已撤销")
+    return _validate_profile_document(
+        profile,
+        execution_policy=row["execution_policy"],
+        profile_id=row.get("execution_profile_id"),
+        profile_digest=profile_digest,
+        artifact_version_id=row["artifact_version_public_id"],
+        artifact_digest=_digest_label(row["published_artifact_sha256"]),
+    )
+
+
+def _frozen_payload(row, execution_profile: dict[str, Any] | None = None) -> dict:
     return {
         "skill_id": row["skill_public_id"],
         "artifact_version_id": row["artifact_version_public_id"],
         "published_artifact_digest": _digest_label(row["published_artifact_sha256"]),
         "normalized_manifest_digest": _digest_label(row["normalized_manifest_sha256"]),
         "runtime_policy": row["runtime_policy"],
+        "install_policy": row["install_policy"],
+        "content_mode": row["content_mode"],
+        "execution_policy": row["execution_policy"],
+        "execution_profile_id": row.get("execution_profile_id"),
+        "execution_profile_digest": (
+            _digest_label(row["execution_profile_digest"])
+            if row.get("execution_profile_digest")
+            else None
+        ),
+        "execution_profile": execution_profile,
         "requested_capabilities_digest": _digest_label(row["requested_capabilities_sha256"]),
     }
 
 
 def _resolution_response(intent) -> dict:
     manifest = intent["frozen_manifest"] or {}
+    execution_profile = _validate_profile_document(
+        _profile_document(intent.get("frozen_execution_profile")),
+        execution_policy=intent["frozen_execution_policy"],
+        profile_id=intent["frozen_execution_profile_id"],
+        profile_digest=intent["frozen_execution_profile_digest"],
+        artifact_version_id=intent["frozen_artifact_version_id"],
+        artifact_digest=intent["frozen_published_artifact_digest"],
+    )
     return {
         "resolution_id": intent["resolution_id"],
         "status": intent["status"],
@@ -531,6 +649,12 @@ def _resolution_response(intent) -> dict:
         "published_artifact_digest": intent["frozen_published_artifact_digest"],
         "normalized_manifest_digest": intent["frozen_normalized_manifest_digest"],
         "runtime_policy": intent["frozen_runtime_policy"],
+        "install_policy": intent["frozen_install_policy"],
+        "content_mode": intent["frozen_content_mode"],
+        "execution_policy": intent["frozen_execution_policy"],
+        "execution_profile_id": intent["frozen_execution_profile_id"],
+        "execution_profile_digest": intent["frozen_execution_profile_digest"],
+        "execution_profile": execution_profile,
         "requested_capabilities_digest": intent["frozen_requested_capabilities_digest"],
         "resolution_payload_digest": intent["resolution_payload_digest"],
         "expires_at": intent["expires_at"],
@@ -586,7 +710,13 @@ def resolve_install_intent(
             select i.*, v.public_id as artifact_version_public_id, v.version,
                    v.published_artifact_sha256, v.normalized_manifest_sha256,
                    v.requested_capabilities_sha256, v.artifact_size_bytes,
-                   v.normalized_manifest, v.runtime_policy, v.distribution_status,
+                   v.normalized_manifest, v.runtime_policy,
+                   v.install_policy, v.content_mode, v.execution_policy,
+                   v.execution_profile_id, v.execution_profile_digest,
+                   ep.profile as execution_profile,
+                   ep.profile_sha256 as execution_profile_row_digest,
+                   ep.status as execution_profile_status,
+                   v.distribution_status,
                    v.revocation_status, s.public_id as skill_public_id,
                    s.display_name as skill_display_name, s.license as skill_license,
                    u.display_name as publisher_name
@@ -594,6 +724,9 @@ def resolve_install_intent(
             join skill_square.skill_artifact_versions v on v.id = i.artifact_version_id
             join skill_square.skills s on s.id = v.skill_id
             join skill_square.app_users u on u.id = s.publisher_id
+            left join skill_square.skill_execution_profiles ep
+              on ep.artifact_version_id = v.id
+             and ep.public_id = v.execution_profile_id
             where i.intent_token_hash = %s for update of i
             """,
             (_hash(token),),
@@ -616,7 +749,8 @@ def resolve_install_intent(
             if row["bound_agent_client_id"] != machine.client_id:
                 raise IntegrationProblem(409, "install_intent_bound", "InstallIntent 已绑定其他 Agent Client")
             return _resolution_response(row)
-        frozen = _frozen_payload(row)
+        execution_profile = _validated_execution_profile(row)
+        frozen = _frozen_payload(row, execution_profile)
         resolution_id = _public_id("res")
         resolution_digest = _digest_label(hashlib.sha256(canonical_json_bytes(frozen)).hexdigest())
         conn.execute(
@@ -625,7 +759,11 @@ def resolve_install_intent(
             set status = 'resolved', bound_agent_client_id = %s, resolution_id = %s,
                 frozen_skill_id = %s, frozen_artifact_version_id = %s,
                 frozen_published_artifact_digest = %s, frozen_normalized_manifest_digest = %s,
-                frozen_runtime_policy = %s, frozen_requested_capabilities_digest = %s,
+                frozen_runtime_policy = %s, frozen_install_policy = %s,
+                frozen_content_mode = %s, frozen_execution_policy = %s,
+                frozen_execution_profile_id = %s, frozen_execution_profile_digest = %s,
+                frozen_execution_profile = %s::jsonb,
+                frozen_requested_capabilities_digest = %s,
                 resolution_payload_digest = %s, frozen_manifest = %s::jsonb, resolved_at = now()
             where id = %s
             """,
@@ -637,6 +775,14 @@ def resolve_install_intent(
                 frozen["published_artifact_digest"],
                 frozen["normalized_manifest_digest"],
                 frozen["runtime_policy"],
+                frozen["install_policy"],
+                frozen["content_mode"],
+                frozen["execution_policy"],
+                frozen["execution_profile_id"],
+                frozen["execution_profile_digest"],
+                json.dumps(frozen["execution_profile"], ensure_ascii=False)
+                if frozen["execution_profile"] is not None
+                else None,
                 frozen["requested_capabilities_digest"],
                 resolution_digest,
                 json.dumps(row["normalized_manifest"], ensure_ascii=False),
@@ -670,11 +816,20 @@ def consume_install_intent(
         row = conn.execute(
             """
             select i.*, v.public_id as current_artifact_version_id,
+                   v.public_id as artifact_version_public_id,
                    v.published_artifact_sha256, v.normalized_manifest_sha256,
                    v.requested_capabilities_sha256, v.runtime_policy,
+                   v.install_policy, v.content_mode, v.execution_policy,
+                   v.execution_profile_id, v.execution_profile_digest,
+                   ep.profile as execution_profile,
+                   ep.profile_sha256 as execution_profile_row_digest,
+                   ep.status as execution_profile_status,
                    v.distribution_status, v.revocation_status
             from skill_square.install_intents i
             join skill_square.skill_artifact_versions v on v.id = i.artifact_version_id
+            left join skill_square.skill_execution_profiles ep
+              on ep.artifact_version_id = v.id
+             and ep.public_id = v.execution_profile_id
             where i.resolution_id = %s for update of i
             """,
             (resolution_id,),
@@ -693,12 +848,23 @@ def consume_install_intent(
             raise IntegrationProblem(410, "install_intent_expired", "InstallIntent 已过期")
         if row["status"] != "resolved":
             raise IntegrationProblem(409, "install_intent_changed", "InstallIntent 状态已变化")
+        current_execution_profile = _validated_execution_profile(row)
         current = {
             "artifact": row["current_artifact_version_id"],
             "published": _digest_label(row["published_artifact_sha256"]),
             "manifest": _digest_label(row["normalized_manifest_sha256"]),
             "capabilities": _digest_label(row["requested_capabilities_sha256"]),
             "policy": row["runtime_policy"],
+            "install_policy": row["install_policy"],
+            "content_mode": row["content_mode"],
+            "execution_policy": row["execution_policy"],
+            "execution_profile_id": row["execution_profile_id"],
+            "execution_profile_digest": (
+                _digest_label(row["execution_profile_digest"])
+                if row["execution_profile_digest"]
+                else None
+            ),
+            "execution_profile": current_execution_profile,
         }
         expected = {
             "artifact": row["frozen_artifact_version_id"],
@@ -706,6 +872,12 @@ def consume_install_intent(
             "manifest": row["frozen_normalized_manifest_digest"],
             "capabilities": row["frozen_requested_capabilities_digest"],
             "policy": row["frozen_runtime_policy"],
+            "install_policy": row["frozen_install_policy"],
+            "content_mode": row["frozen_content_mode"],
+            "execution_policy": row["frozen_execution_policy"],
+            "execution_profile_id": row["frozen_execution_profile_id"],
+            "execution_profile_digest": row["frozen_execution_profile_digest"],
+            "execution_profile": _profile_document(row["frozen_execution_profile"]),
         }
         if row["distribution_status"] != "published" or row["revocation_status"] != "active":
             conn.execute("update skill_square.install_intents set status = 'revoked', revoked_at = now() where id = %s", (row["id"],))
@@ -738,6 +910,14 @@ def consume_install_intent(
 
 
 def _consume_response(row) -> dict:
+    execution_profile = _validate_profile_document(
+        _profile_document(row.get("frozen_execution_profile")),
+        execution_policy=row["frozen_execution_policy"],
+        profile_id=row["frozen_execution_profile_id"],
+        profile_digest=row["frozen_execution_profile_digest"],
+        artifact_version_id=row["frozen_artifact_version_id"],
+        artifact_digest=row["frozen_published_artifact_digest"],
+    )
     return {
         "intent_id": row["id"],
         "resolution_id": row["resolution_id"],
@@ -747,6 +927,12 @@ def _consume_response(row) -> dict:
         "published_artifact_digest": row["frozen_published_artifact_digest"],
         "normalized_manifest_digest": row["frozen_normalized_manifest_digest"],
         "runtime_policy": row["frozen_runtime_policy"],
+        "install_policy": row["frozen_install_policy"],
+        "content_mode": row["frozen_content_mode"],
+        "execution_policy": row["frozen_execution_policy"],
+        "execution_profile_id": row["frozen_execution_profile_id"],
+        "execution_profile_digest": row["frozen_execution_profile_digest"],
+        "execution_profile": execution_profile,
         "requested_capabilities_digest": row["frozen_requested_capabilities_digest"],
         "resolution_payload_digest": row["resolution_payload_digest"],
         "manifest": row["frozen_manifest"] or {},

@@ -22,7 +22,14 @@ import {
 } from 'lucide-react'
 import SiteHeader from '../components/SiteHeader'
 import { api } from '../lib/api'
-import { formatBytes, formatDay, policyLabel } from '../lib/format'
+import {
+  executionPolicyLabel,
+  fileRoleLabel,
+  formatBytes,
+  formatDay,
+  installPolicyLabel,
+  policyLabel,
+} from '../lib/format'
 
 const categoryIcons = {
   '内容创作': FileText,
@@ -93,9 +100,15 @@ function RequirementsPanel({ skill, installable }) {
   return (
     <section className="standalone-panel standalone-requirements">
       <div className="standalone-panel-heading"><div><h2>运行与外部要求</h2><p>声明只代表 Skill 的请求，不等于平台已经授权。</p></div><ShieldCheck size={22} /></div>
-      <div className={`standalone-policy ${installable ? 'allowed' : 'blocked'}`}>
-        <ShieldCheck size={20} />
-        <span><b>{policyLabel(skill.latest_version.runtime_policy)}</b><small>最终权限由 Agent 策略、管理员限制、用户授权和运行沙箱共同决定。</small></span>
+      <div className="standalone-policy-stack">
+        <div className={`standalone-policy ${installable ? 'allowed' : 'blocked'}`}>
+          <PackageCheck size={20} />
+          <span><b>{installPolicyLabel(skill.latest_version.install_policy)}</b><small>安装只加载说明和允许的只读资料，不自动授权 Python。</small></span>
+        </div>
+        <div className={`standalone-policy ${skill.latest_version.execution_policy === 'sandboxed_allowed' ? 'allowed' : 'pending'}`}>
+          <ShieldCheck size={20} />
+          <span><b>{executionPolicyLabel(skill.latest_version.execution_policy)}</b><small>最终执行仍由 Agent 策略、当前用户授权和 OpenSandbox 共同决定。</small></span>
+        </div>
       </div>
       <div className="standalone-requirement-grid">
         {requirementRows.map(({ icon: Icon, label, value, risk }) => <div key={label} className={risk ? 'risk' : ''}><Icon size={18} /><span><b>{label}</b><small>{value}</small></span></div>)}
@@ -177,13 +190,17 @@ export default function SkillDetailPage() {
     }
   }
 
-  const installable = skill && ['instruction_only_allowed', 'resources_read_only_allowed', 'sandboxed_script_allowed'].includes(skill.latest_version.runtime_policy)
+  const installable = skill && (
+    skill.latest_version.install_policy
+      ? skill.latest_version.install_policy === 'install_allowed'
+      : ['instruction_only_allowed', 'resources_read_only_allowed', 'sandboxed_script_allowed'].includes(skill.latest_version.runtime_policy)
+  )
   const SkillIcon = skill ? (categoryIcons[skill.category] || Sparkles) : Sparkles
   const fileCounts = useMemo(() => {
     if (!skill) return { scripts: 0, resources: 0 }
     return skill.files.reduce((counts, file) => ({
-      scripts: counts.scripts + (file.is_executable || file.file_kind === 'script' ? 1 : 0),
-      resources: counts.resources + (['reference', 'asset'].includes(file.file_kind) ? 1 : 0),
+      scripts: counts.scripts + (['entrypoint_candidate', 'helper_module'].includes(file.file_role) ? 1 : 0),
+      resources: counts.resources + (['reference', 'asset', 'test_data'].includes(file.file_role) ? 1 : 0),
     }), { scripts: 0, resources: 0 })
   }, [skill])
 
@@ -209,7 +226,13 @@ export default function SkillDetailPage() {
               <div className="standalone-skill-actions">
                 <a className="primary-button" href={`/api/v1/skill-artifact-versions/${skill.latest_version.artifact_version_id}/download`} download={`${skill.slug}.zip`}><Download size={18} />下载 ZIP</a>
                 <button className="agent-button" onClick={install} disabled={!installable || installing}><Bot size={18} />{installing ? '正在跳转…' : '应用到 Agent'}</button>
-                <small>{installable ? '在 Agent 内确认版本、权限和执行环境后启用；脚本只在 OpenSandbox 中运行' : '当前脚本入口未获运行批准或受策略限制'}</small>
+                <small>{installable
+                  ? skill.latest_version.execution_policy === 'review_required'
+                    ? '可以先安装说明和参考资料；Python 待审核，当前不可运行'
+                    : skill.latest_version.execution_policy === 'sandboxed_allowed'
+                      ? '固定入口仍需在 Agent 内逐次确认，并且只能通过 OpenSandbox 运行'
+                      : '在 Agent 内确认版本和只读权限后启用'
+                  : '当前制品因完整性、安全撤销或平台策略禁止安装'}</small>
               </div>
             </section>
 
@@ -223,7 +246,7 @@ export default function SkillDetailPage() {
               <div className="standalone-skill-main">
                 {tab === 'introduction' && <section className="standalone-panel"><div className="standalone-panel-heading"><div><h2>完整 Skill 说明</h2><p>正文来自当前不可变制品中的 {skill.normalized_manifest?.entrypoint || 'SKILL.md'}。</p></div><ScrollText size={22} /></div><MarkdownDocument content={skill.skill_md_content || ''} /></section>}
 
-                {tab === 'files' && <section className="standalone-panel standalone-files-panel"><div className="standalone-panel-heading"><div><h2>制品文件</h2><p>{skill.latest_version.file_count} 个文件 · {formatBytes(skill.latest_version.artifact_size_bytes)}</p></div><PackageCheck size={22} /></div><div className="standalone-file-browser"><div className="standalone-file-list">{skill.files.map((item) => <button key={item.path} className={preview?.path === item.path ? 'active' : ''} onClick={() => openFile(item)}><File size={16} /><span><b>{item.path}</b><small>{item.file_kind} · {formatBytes(item.size_bytes)}</small></span>{item.is_executable ? <em>执行内容</em> : isPreviewable(item) ? <small className="preview-tag">预览</small> : null}</button>)}</div><div className="standalone-file-preview"><header><span><FileText size={15} />{preview?.path || '选择文件'}</span>{previewing && <small>正在读取…</small>}</header>{preview?.unsupported ? <div className="standalone-preview-empty"><File size={25} /><b>该文件不支持在线预览</b><span>请下载 ZIP 后在本地安全查看。</span></div> : preview?.error ? <div className="standalone-preview-empty error"><X size={25} /><b>文件读取失败</b><span>{preview.error}</span></div> : preview?.media_type?.includes('markdown') || preview?.path?.toLowerCase().endsWith('.md') ? <MarkdownDocument content={preview?.content || ''} /> : <pre>{preview?.content || '从左侧选择一个可预览的文本文件。'}</pre>}</div></div></section>}
+                {tab === 'files' && <section className="standalone-panel standalone-files-panel"><div className="standalone-panel-heading"><div><h2>制品文件</h2><p>{skill.latest_version.file_count} 个文件 · {formatBytes(skill.latest_version.artifact_size_bytes)}</p></div><PackageCheck size={22} /></div><div className="standalone-file-browser"><div className="standalone-file-list">{skill.files.map((item) => <button key={item.path} className={preview?.path === item.path ? 'active' : ''} onClick={() => openFile(item)}><File size={16} /><span><b>{item.path}</b><small>{fileRoleLabel(item.file_role)} · {formatBytes(item.size_bytes)}</small></span>{item.file_role === 'entrypoint_candidate' ? <em>{skill.latest_version.execution_policy === 'sandboxed_allowed' ? '已审核入口' : '入口待审核'}</em> : isPreviewable(item) ? <small className="preview-tag">预览</small> : null}</button>)}</div><div className="standalone-file-preview"><header><span><FileText size={15} />{preview?.path || '选择文件'}</span>{previewing && <small>正在读取…</small>}</header>{preview?.unsupported ? <div className="standalone-preview-empty"><File size={25} /><b>该文件不支持在线预览</b><span>请下载 ZIP 后在本地安全查看。</span></div> : preview?.error ? <div className="standalone-preview-empty error"><X size={25} /><b>文件读取失败</b><span>{preview.error}</span></div> : preview?.media_type?.includes('markdown') || preview?.path?.toLowerCase().endsWith('.md') ? <MarkdownDocument content={preview?.content || ''} /> : <pre>{preview?.content || '从左侧选择一个可预览的文本文件。'}</pre>}</div></div></section>}
 
                 {tab === 'versions' && <section className="standalone-panel"><div className="standalone-panel-heading"><div><h2>版本记录</h2><p>每个版本均固定摘要，不会覆盖原始制品。</p></div><Clock3 size={22} /></div><div className="standalone-version-list">{skill.versions.map((version, index) => <article key={version.artifact_version_id}><span className={version.revocation_status === 'active' ? 'active' : 'revoked'}>{index === 0 ? '当前版本' : version.revocation_status}</span><div><h3>v{version.version}</h3><p>{formatDay(version.published_at)} · {formatBytes(version.artifact_size_bytes)} · {version.download_count} 次下载</p><code>{version.published_artifact_digest}</code></div><a href={`/api/v1/skill-artifact-versions/${version.artifact_version_id}/download`} aria-label={`下载 ${version.version}`}><Download size={17} /></a></article>)}</div></section>}
 
@@ -231,7 +254,7 @@ export default function SkillDetailPage() {
               </div>
 
               <aside className="standalone-skill-sidebar">
-                <section className="standalone-panel"><h2>版本概览</h2><dl className="standalone-source-facts"><div><dt>文件</dt><dd>{skill.files.length}</dd></div><div><dt>资源</dt><dd>{fileCounts.resources}</dd></div><div><dt>脚本</dt><dd>{fileCounts.scripts}</dd></div><div><dt>运行策略</dt><dd>{policyLabel(skill.latest_version.runtime_policy)}</dd></div></dl></section>
+                <section className="standalone-panel"><h2>版本概览</h2><dl className="standalone-source-facts"><div><dt>文件</dt><dd>{skill.files.length}</dd></div><div><dt>资源</dt><dd>{fileCounts.resources}</dd></div><div><dt>脚本代码</dt><dd>{fileCounts.scripts}</dd></div><div><dt>安装状态</dt><dd>{installPolicyLabel(skill.latest_version.install_policy)}</dd></div><div><dt>Python 状态</dt><dd>{executionPolicyLabel(skill.latest_version.execution_policy)}</dd></div><div><dt>兼容策略</dt><dd>{policyLabel(skill.latest_version.runtime_policy)}</dd></div></dl></section>
                 <section className="standalone-panel"><h2>来源与发布</h2><dl className="standalone-source-facts"><div><dt>发布者</dt><dd>{skill.publisher.display_name}</dd></div><div><dt>许可证</dt><dd>{skill.license}</dd></div><div><dt>来源类型</dt><dd>{skill.source.type === 'repository' ? '公开仓库' : '平台制品'}</dd></div>{skill.source.commit_sha && <div><dt>固定 commit</dt><dd><code>{skill.source.commit_sha.slice(0, 12)}</code></dd></div>}</dl>{skill.source.url && <a className="standalone-source-link" href={sourceHref(skill)} target="_blank" rel="noreferrer"><Github size={16} />查看固定版本源码</a>}</section>
                 <section className="standalone-panel standalone-digests"><h2>完整性摘要</h2><span><b>Artifact</b><code>{skill.latest_version.published_artifact_digest}</code></span><span><b>Manifest</b><code>{skill.latest_version.normalized_manifest_digest}</code></span><span><b>Capabilities</b><code>{skill.latest_version.requested_capabilities_digest}</code></span></section>
               </aside>

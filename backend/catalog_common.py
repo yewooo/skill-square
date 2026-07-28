@@ -10,7 +10,9 @@ select
   v.requested_capabilities_sha256, v.artifact_size_bytes, v.normalized_manifest,
   v.published_artifact_path, v.published_storage_provider, v.published_bucket,
   v.published_object_key, v.published_version_id,
-  v.runtime_policy, v.distribution_status, v.revocation_status, v.download_count, v.published_at
+  v.runtime_policy, v.install_policy, v.content_mode, v.execution_policy,
+  v.execution_profile_id, v.execution_profile_digest,
+  v.distribution_status, v.revocation_status, v.download_count, v.published_at
 from skill_square.skills s
 join skill_square.app_users u on u.id = s.publisher_id
 join lateral (
@@ -89,6 +91,33 @@ def serialize_catalog_row(row: dict) -> dict:
             "normalized_manifest_digest": f"sha256:{row['normalized_manifest_sha256']}",
             "requested_capabilities_digest": f"sha256:{row['requested_capabilities_sha256']}",
             "runtime_policy": row["runtime_policy"],
+            "install_policy": row.get("install_policy") or (
+                "install_blocked"
+                if row["runtime_policy"] == "artifact_blocked"
+                else "install_allowed"
+            ),
+            "content_mode": row.get("content_mode") or (
+                "resources_with_scripts"
+                if row["runtime_policy"] in {"script_execution_blocked", "sandboxed_script_allowed"}
+                else "resources_read_only"
+                if row["runtime_policy"] == "resources_read_only_allowed"
+                else "instruction_only"
+            ),
+            "execution_policy": row.get("execution_policy") or (
+                "sandboxed_allowed"
+                if row["runtime_policy"] == "sandboxed_script_allowed"
+                else "review_required"
+                if row["runtime_policy"] == "script_execution_blocked"
+                else "blocked"
+                if row["runtime_policy"] == "artifact_blocked"
+                else "not_applicable"
+            ),
+            "execution_profile_id": row.get("execution_profile_id"),
+            "execution_profile_digest": (
+                f"sha256:{row['execution_profile_digest']}"
+                if row.get("execution_profile_digest")
+                else None
+            ),
             "skill_type": classification.get("skill_type", "instruction_only"),
             "file_count": manifest.get("file_summary", {}).get("file_count", 0),
             "artifact_size_bytes": row["artifact_size_bytes"],

@@ -29,6 +29,7 @@ import {
   XCircle,
 } from 'lucide-react'
 import { api, formatBytes, formatDate } from '../lib/api'
+import { fileRoleLabel } from '../lib/format'
 
 const fileIcon = (kind) => kind === 'script' ? <FileCode2 size={16} /> : kind === 'skill' ? <FileText size={16} /> : <File size={16} />
 
@@ -150,8 +151,8 @@ function FileList({ files }) {
     return result
   }, [files])
   return <div className="admin-file-tree">
-    {(groups._root || []).map((file) => <div key={file.path}>{fileIcon(file.file_kind)}<span>{file.label}</span><small>{formatBytes(file.size_bytes)}</small></div>)}
-    {Object.entries(groups).filter(([name]) => name !== '_root').map(([folder, children]) => <section key={folder}><header><ChevronDown size={14} /><Folder size={16} /><b>{folder}/</b><small>{children.length}</small></header>{children.map((file) => <div className="tree-child" key={file.path}>{fileIcon(file.file_kind)}<span>{file.label}</span><small>{formatBytes(file.size_bytes)}</small></div>)}</section>)}
+    {(groups._root || []).map((file) => <div key={file.path}>{fileIcon(file.file_kind)}<span>{file.label}<em>{fileRoleLabel(file.file_role)}</em></span><small>{formatBytes(file.size_bytes)}</small></div>)}
+    {Object.entries(groups).filter(([name]) => name !== '_root').map(([folder, children]) => <section key={folder}><header><ChevronDown size={14} /><Folder size={16} /><b>{folder}/</b><small>{children.length}</small></header>{children.map((file) => <div className="tree-child" key={file.path}>{fileIcon(file.file_kind)}<span>{file.label}<em>{fileRoleLabel(file.file_role)}</em></span><small>{formatBytes(file.size_bytes)}</small></div>)}</section>)}
   </div>
 }
 
@@ -200,22 +201,105 @@ function RiskPanel({ detail, report, onRescan, onDynamicAnalysis, busy }) {
   </>
 }
 
-function ScriptRuntimeApproval({ detail, enabled, onEnabledChange, selectedIds, onSelectedIdsChange, environmentDigest, onEnvironmentDigestChange }) {
+const defaultInputSchema = JSON.stringify({
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    file_ids: { type: 'array', items: { type: 'string' } },
+    evaluation_file_id: { type: 'string' },
+    mcp_target: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        provider_id: { type: 'string' },
+        transport: { type: 'string', enum: ['stdio', 'http', 'sse'] },
+      },
+      required: ['provider_id', 'transport'],
+    },
+    model_profile_id: { type: 'string' },
+  },
+  required: ['file_ids', 'evaluation_file_id', 'mcp_target', 'model_profile_id'],
+}, null, 2)
+
+const defaultOutputSchema = JSON.stringify({
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    report_file_id: { type: 'string' },
+    summary: { type: 'string' },
+  },
+  required: ['report_file_id'],
+}, null, 2)
+
+const emptyRuntimeApproval = {
+  runtimeImageId: 'agent-studio-tool-runtime-2026-07-28',
+  runtimeImageDigest: '',
+  adapterId: 'mcp-evaluation-v1',
+  adapterDigest: '',
+  environmentDigest: '',
+  inputSchemaText: defaultInputSchema,
+  outputSchemaText: defaultOutputSchema,
+  networkMode: 'reviewed_providers',
+  mcpProviderIds: 'local_demo_mcp',
+  modelProfileIds: 'agent-default',
+  subprocessPolicy: 'reviewed_entrypoint_only',
+  maxCases: 10,
+  maxModelCalls: 80,
+  maxToolCallsPerCase: 20,
+  maxWallTimeSeconds: 300,
+}
+
+function ScriptRuntimeApproval({ detail, enabled, onEnabledChange, selectedIds, onSelectedIdsChange, approval, onApprovalChange }) {
   const scan = detail.scan_summary || {}
   const entrypoints = scan.script_entrypoints || []
   if (detail.skill_type !== 'scripted' || detail.status !== 'pending_review') return null
-  const blocked = scan.network_access === 'review' || scan.shell_access || scan.script_network_requested || (scan.script_secret_names || []).length > 0
+  const blocked = (scan.script_secret_names || []).length > 0
+  const requiresNetwork = scan.network_access === 'review' || scan.script_network_requested
+  const requiresSubprocess = Boolean(scan.shell_access)
   const toggleEntrypoint = (entrypointId) => {
     onSelectedIdsChange(selectedIds.includes(entrypointId)
       ? selectedIds.filter((item) => item !== entrypointId)
       : [...selectedIds, entrypointId])
   }
+  const update = (name, value) => onApprovalChange({ ...approval, [name]: value })
   return <section className={`script-approval-block ${blocked ? 'blocked' : ''}`}>
     <header><span><ShieldCheck size={18} /><b>OpenSandbox 脚本运行授权</b></span><label className="script-runtime-toggle"><input type="checkbox" checked={enabled} disabled={blocked || !entrypoints.length} onChange={(event) => onEnabledChange(event.target.checked)} /><i />允许 Agent 调用已审核入口</label></header>
-    <p>{blocked ? '检测到网络、子进程或 Secret 请求。v1 可发布该 Skill，但脚本必须保持不可运行。' : '关闭时只发布内容；开启后仍需用户在 Agent 中逐次确认，且只允许 OpenSandbox 执行下方固定入口。'}</p>
+    <p>{blocked ? '检测到长期 Secret 请求。Skill 内容仍可安装，但脚本不能获得运行授权。' : '关闭时只发布说明与参考资料；开启后冻结入口、镜像、平台 Adapter、输入输出和权限，Agent 每次执行前仍需用户确认。'}</p>
     {enabled ? <div className="script-approval-fields">
       <div className="script-entrypoint-list"><span>批准入口</span>{entrypoints.map((entrypoint) => <label key={entrypoint.id}><input type="checkbox" checked={selectedIds.includes(entrypoint.id)} onChange={() => toggleEntrypoint(entrypoint.id)} /><span><b>{entrypoint.id}</b><code>{entrypoint.runtime} · {entrypoint.path}</code><small>{entrypoint.description}</small></span></label>)}</div>
-      <label className="environment-digest-field">不可变运行镜像摘要<input value={environmentDigest} onChange={(event) => onEnvironmentDigestChange(event.target.value.trim())} spellCheck="false" placeholder="sha256:64 位十六进制摘要" /><small>必须与 Agent 的 AGENT_OPENSANDBOX_IMAGE_DIGEST 完全一致。</small></label>
+      <div className="script-approval-config">
+        <h4>固定运行身份</h4>
+        <div className="script-field-grid">
+          <label>运行镜像 ID<input value={approval.runtimeImageId} onChange={(event) => update('runtimeImageId', event.target.value.trim())} spellCheck="false" /></label>
+          <label>平台 Adapter ID<input value={approval.adapterId} onChange={(event) => update('adapterId', event.target.value.trim())} spellCheck="false" /></label>
+        </div>
+        <label>运行镜像摘要<input value={approval.runtimeImageDigest} onChange={(event) => update('runtimeImageDigest', event.target.value.trim())} spellCheck="false" placeholder="sha256:64 位十六进制摘要" /></label>
+        <label>Adapter 摘要<input value={approval.adapterDigest} onChange={(event) => update('adapterDigest', event.target.value.trim())} spellCheck="false" placeholder="sha256:64 位十六进制摘要" /></label>
+        <label>环境锁定摘要<input value={approval.environmentDigest} onChange={(event) => update('environmentDigest', event.target.value.trim())} spellCheck="false" placeholder="sha256:依赖锁文件或环境清单摘要" /></label>
+      </div>
+      <div className="script-approval-config wide">
+        <h4>受控能力</h4>
+        <div className="script-field-grid">
+          <label>网络范围<select value={approval.networkMode} onChange={(event) => update('networkMode', event.target.value)}><option value="none">禁止网络</option><option value="reviewed_providers">仅审核过的 Provider</option></select><small>{requiresNetwork ? '扫描发现网络请求，批准执行时必须选择受控 Provider。' : 'Skill 不能提交任意 URL 或 Header。'}</small></label>
+          <label>子进程范围<select value={approval.subprocessPolicy} onChange={(event) => update('subprocessPolicy', event.target.value)}><option value="none">禁止子进程</option><option value="reviewed_entrypoint_only">仅固定入口需要的受控子进程</option></select><small>{requiresSubprocess ? '扫描发现子进程调用，不能以 none 批准。' : '默认不允许派生任意命令。'}</small></label>
+          <label>MCP Provider IDs<input value={approval.mcpProviderIds} onChange={(event) => update('mcpProviderIds', event.target.value)} placeholder="例如 mcp.eval.production，逗号分隔" /></label>
+          <label>模型配置 IDs<input value={approval.modelProfileIds} onChange={(event) => update('modelProfileIds', event.target.value)} placeholder="例如 model.eval.deepseek，逗号分隔" /></label>
+        </div>
+        <div className="script-limit-grid">
+          <label>最多用例<input type="number" min="1" max="100" value={approval.maxCases} onChange={(event) => update('maxCases', Number(event.target.value))} /></label>
+          <label>最多模型调用<input type="number" min="0" max="1000" value={approval.maxModelCalls} onChange={(event) => update('maxModelCalls', Number(event.target.value))} /></label>
+          <label>每用例最多工具调用<input type="number" min="0" max="100" value={approval.maxToolCallsPerCase} onChange={(event) => update('maxToolCallsPerCase', Number(event.target.value))} /></label>
+          <label>最长运行秒数<input type="number" min="1" max="900" value={approval.maxWallTimeSeconds} onChange={(event) => update('maxWallTimeSeconds', Number(event.target.value))} /></label>
+        </div>
+      </div>
+      <div className="script-approval-config wide">
+        <h4>平台 JSON 适配契约</h4>
+        <div className="script-schema-grid">
+          <label>输入 JSON Schema<textarea rows="9" value={approval.inputSchemaText} onChange={(event) => update('inputSchemaText', event.target.value)} spellCheck="false" /></label>
+          <label>输出 JSON Schema<textarea rows="9" value={approval.outputSchemaText} onChange={(event) => update('outputSchemaText', event.target.value)} spellCheck="false" /></label>
+        </div>
+        <small>平台 Adapter 负责把统一 JSON 转为脚本参数；模型不能自由拼接命令。</small>
+      </div>
     </div> : null}
   </section>
 }
@@ -238,7 +322,7 @@ export default function AdminPage() {
   const [notice, setNotice] = useState('')
   const [scriptRuntimeEnabled, setScriptRuntimeEnabled] = useState(false)
   const [approvedEntrypointIds, setApprovedEntrypointIds] = useState([])
-  const [environmentDigest, setEnvironmentDigest] = useState('')
+  const [runtimeApproval, setRuntimeApproval] = useState(emptyRuntimeApproval)
   const [securityHealth, setSecurityHealth] = useState(null)
 
   const loadNotifications = useCallback(() => api('/api/admin/submissions/notifications')
@@ -334,7 +418,11 @@ export default function AdminPage() {
   useEffect(() => {
     setScriptRuntimeEnabled(false)
     setApprovedEntrypointIds([])
-    setEnvironmentDigest('')
+    setRuntimeApproval({
+      ...emptyRuntimeApproval,
+      networkMode: detail?.scan_summary?.network_access === 'review' || detail?.scan_summary?.script_network_requested ? 'reviewed_providers' : 'none',
+      subprocessPolicy: detail?.scan_summary?.shell_access ? 'reviewed_entrypoint_only' : 'none',
+    })
   }, [detail?.public_id])
 
   const refreshAll = async () => {
@@ -405,12 +493,40 @@ export default function AdminPage() {
     }
     if (decision === 'approve' && scriptRuntimeEnabled) {
       if (!approvedEntrypointIds.length) { setNotice('error:请至少选择一个允许运行的固定入口'); return }
-      if (!/^sha256:[0-9a-f]{64}$/.test(environmentDigest)) { setNotice('error:请填写有效的不可变运行镜像摘要'); return }
+      const digestFields = [runtimeApproval.runtimeImageDigest, runtimeApproval.adapterDigest, runtimeApproval.environmentDigest]
+      if (digestFields.some((value) => !/^sha256:[0-9a-f]{64}$/.test(value))) { setNotice('error:请填写有效的运行镜像、Adapter 与环境 SHA-256 摘要'); return }
+      if (runtimeApproval.networkMode === 'reviewed_providers' && !runtimeApproval.mcpProviderIds.trim() && !runtimeApproval.modelProfileIds.trim()) { setNotice('error:受控网络必须至少绑定一个 MCP Provider 或模型配置'); return }
+      try {
+        JSON.parse(runtimeApproval.inputSchemaText)
+        JSON.parse(runtimeApproval.outputSchemaText)
+      } catch {
+        setNotice('error:输入输出 JSON Schema 格式无效')
+        return
+      }
     }
     setBusy(true)
     try {
       const reviewPayload = { decision, comment }
-      if (decision === 'approve' && scriptRuntimeEnabled) reviewPayload.script_runtime_approval = { approved_entrypoint_ids: approvedEntrypointIds, environment_digest: environmentDigest }
+      if (decision === 'approve' && scriptRuntimeEnabled) reviewPayload.script_runtime_approval = {
+        approved_entrypoint_ids: approvedEntrypointIds,
+        runtime_image_id: runtimeApproval.runtimeImageId,
+        runtime_image_digest: runtimeApproval.runtimeImageDigest,
+        adapter_id: runtimeApproval.adapterId,
+        adapter_digest: runtimeApproval.adapterDigest,
+        environment_digest: runtimeApproval.environmentDigest,
+        input_schema: JSON.parse(runtimeApproval.inputSchemaText),
+        output_schema: JSON.parse(runtimeApproval.outputSchemaText),
+        capabilities: {
+          network_mode: runtimeApproval.networkMode,
+          mcp_provider_ids: runtimeApproval.mcpProviderIds.split(',').map((item) => item.trim()).filter(Boolean),
+          model_profile_ids: runtimeApproval.modelProfileIds.split(',').map((item) => item.trim()).filter(Boolean),
+          subprocess_policy: runtimeApproval.subprocessPolicy,
+          max_cases: runtimeApproval.maxCases,
+          max_model_calls: runtimeApproval.maxModelCalls,
+          max_tool_calls_per_case: runtimeApproval.maxToolCallsPerCase,
+          max_wall_time_seconds: runtimeApproval.maxWallTimeSeconds,
+        },
+      }
       const updated = await api(`/api/admin/submissions/${detail.public_id}/review`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(reviewPayload) })
       await markRowsRead(updated.status, [updated])
       setNotice(decision === 'approve' ? '已批准并发布' : decision === 'reject' ? '已拒绝该提交' : '已退回修改')
@@ -451,7 +567,7 @@ export default function AdminPage() {
             <div className="inspector-summary"><p>{detail.description}</p><dl><div><dt>提交人</dt><dd>{detail.submitter_name}<small>{detail.submitter_email}</small></dd></div><div><dt>版本 / 许可</dt><dd>v{detail.version}<small>{detail.license}</small></dd></div><div><dt>来源</dt><dd>{detail.source_type === 'zip' ? detail.original_filename : '公开仓库'}<small>{detail.source_type === 'zip' ? formatBytes(detail.file_size_bytes) : detail.source_subpath || detail.source_url}</small></dd></div><div><dt>类型</dt><dd>{detail.skill_type}<small>{detail.category}</small></dd></div></dl></div>
             <RepositorySyncBanner detail={detail} />
             <div className="inspector-tabs"><button className={tab === 'files' ? 'active' : ''} onClick={() => setTab('files')}>文件结构 <span>{detail.scan_summary?.file_count || detail.files?.length || 0}</span></button><button className={tab === 'risk' ? 'active' : ''} onClick={() => setTab('risk')}>安全报告 {findingCount > 0 ? <span className="attention">{findingCount}</span> : <span>0</span>}</button><button className={tab === 'history' ? 'active' : ''} onClick={() => setTab('history')}>审核记录 <span>{detail.events?.length || 0}</span></button></div>
-            <div className="inspector-body">{tab === 'files' ? <FileList files={detail.files || []} /> : tab === 'risk' ? <><RiskPanel detail={detail} report={securityReport} onRescan={rescanSecurity} onDynamicAnalysis={requestDynamicAnalysis} busy={busy} /><ScriptRuntimeApproval detail={detail} enabled={scriptRuntimeEnabled} onEnabledChange={setScriptRuntimeEnabled} selectedIds={approvedEntrypointIds} onSelectedIdsChange={setApprovedEntrypointIds} environmentDigest={environmentDigest} onEnvironmentDigestChange={setEnvironmentDigest} /></> : <div className="review-history">{detail.events?.length ? detail.events.map((item, index) => <div key={`${item.created_at}-${index}`}><History size={18} /><span><b>{item.actor_name} · {adminEventLabels[item.event_type] || item.event_type}</b><p>{item.comment || `${item.from_status || '创建'} → ${item.to_status || '结束'}`}</p><small>{formatDate(item.created_at)}</small></span></div>) : <div className="queue-empty"><History size={24} /><b>暂无审核记录</b></div>}</div>}</div>
+            <div className="inspector-body">{tab === 'files' ? <FileList files={detail.files || []} /> : tab === 'risk' ? <><RiskPanel detail={detail} report={securityReport} onRescan={rescanSecurity} onDynamicAnalysis={requestDynamicAnalysis} busy={busy} /><ScriptRuntimeApproval detail={detail} enabled={scriptRuntimeEnabled} onEnabledChange={setScriptRuntimeEnabled} selectedIds={approvedEntrypointIds} onSelectedIdsChange={setApprovedEntrypointIds} approval={runtimeApproval} onApprovalChange={setRuntimeApproval} /></> : <div className="review-history">{detail.events?.length ? detail.events.map((item, index) => <div key={`${item.created_at}-${index}`}><History size={18} /><span><b>{item.actor_name} · {adminEventLabels[item.event_type] || item.event_type}</b><p>{item.comment || `${item.from_status || '创建'} → ${item.to_status || '结束'}`}</p><small>{formatDate(item.created_at)}</small></span></div>) : <div className="queue-empty"><History size={24} /><b>暂无审核记录</b></div>}</div>}</div>
             {['pending_review', 'approved', 'unpublished'].includes(detail.status) ? <footer className="review-footer"><label>{detail.status === 'approved' ? '下架原因' : detail.status === 'unpublished' ? '恢复说明' : '审核意见'}<textarea rows="2" value={comment} onChange={(e) => setComment(e.target.value)} placeholder={detail.status === 'pending_review' ? '必填：说明批准、拒绝或退回修改的依据' : '填写本次操作说明'} /></label><div>
               {detail.status === 'pending_review' && <>
                 {detail.source_type === 'repository' && detail.repository_sync_status !== 'synced' && <button className="review-button sync" disabled={busy} onClick={syncRepository}>{busy ? <LoaderCircle className="spin" size={17} /> : <RefreshCw size={17} />}同步并固定 commit</button>}
